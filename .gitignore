@@ -96,6 +96,7 @@ modules.order
 # We don't want to ignore the following even if they are dot-files
 #
 !.clang-format
+!.clangd
 !.cocciconfig
 !.get_maintainer.ignore
 !.gitattributes
@@ -103,6 +104,8 @@ modules.order
 !.kunitconfig
 !.mailmap
 !.rustfmt.toml
+!.vscode
+!.vscode/**
 
 #
 # Generated include files

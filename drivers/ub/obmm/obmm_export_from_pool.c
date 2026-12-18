@@ -163,7 +163,7 @@ static void dump_export_pool_args(const struct obmm_export_region *e_reg, bool a
 	unsigned int i;
 	u64 total = 0;
 
-	pr_info("obmm_export_pool: enter e_reg=%px regionid=%d flags=%#lx\n",
+	pr_info("obmm_export_pool: enter e_reg=%p regionid=%d flags=%#lx\n",
 		e_reg, e_reg->region.regionid, e_reg->region.flags);
 	pr_info("obmm_export_pool: allow_mmap=%d fast=%d allow_slow=%d node_count=%u affinity=%d memseg=%#lx mem_size=%#llx\n",
 		region_allow_mmap(&e_reg->region), region_fast_alloc(&e_reg->region),

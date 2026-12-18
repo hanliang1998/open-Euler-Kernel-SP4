@@ -156,12 +156,83 @@ sg_err:
 	return ret;
 }
 
+#define OBMM_EXPORT_POOL_DUMP_MAX 16
+
+static void dump_export_pool_args(const struct obmm_export_region *e_reg, bool allow_slow)
+{
+	unsigned int i;
+	u64 total = 0;
+
+	pr_info("obmm_export_pool: enter e_reg=%p regionid=%d flags=%#lx\n",
+		e_reg, e_reg->region.regionid, e_reg->region.flags);
+	pr_info("obmm_export_pool: allow_mmap=%d fast=%d allow_slow=%d node_count=%u affinity=%d memseg=%#lx mem_size=%#llx\n",
+		region_allow_mmap(&e_reg->region), region_fast_alloc(&e_reg->region),
+		allow_slow, e_reg->node_count, e_reg->affinity, OBMM_MEMSEG_SIZE,
+		e_reg->region.mem_size);
+
+	for (i = 0; i < e_reg->node_count && i < OBMM_MAX_LOCAL_NUMA_NODES; i++) {
+		if (!e_reg->node_mem_size[i])
+			continue;
+		total += e_reg->node_mem_size[i];
+		pr_info("obmm_export_pool: request numa=%u size=%#llx (%llu MiB)\n",
+			i, e_reg->node_mem_size[i], e_reg->node_mem_size[i] >> 20);
+	}
+	pr_info("obmm_export_pool: request total=%#llx (%llu MiB)\n", total, total >> 20);
+}
+
+static void dump_export_pool_result(const struct mem_description_pool *desc,
+				    unsigned int node_count)
+{
+	unsigned int i, printed;
+	unsigned long segs;
+	phys_addr_t range_start, range_end;
+	struct memseg_node *node;
+
+	for (i = 0; i < node_count && i < OBMM_MAX_LOCAL_NUMA_NODES; i++) {
+		if (list_empty(&desc->head[i]))
+			continue;
+
+		printed = 0;
+		segs = 0;
+		range_start = 0;
+		range_end = 0;
+		list_for_each_entry(node, &desc->head[i], list) {
+			segs++;
+			if (range_end && range_end == node->addr) {
+				range_end += OBMM_MEMSEG_SIZE;
+				continue;
+			}
+			if (range_end) {
+				if (printed < OBMM_EXPORT_POOL_DUMP_MAX)
+					pr_info("obmm_export_pool: got numa=%u pa=%pa-%pa len=%#llx\n",
+						i, &range_start, &range_end,
+						(unsigned long long)(range_end - range_start));
+				printed++;
+			}
+			range_start = node->addr;
+			range_end = node->addr + OBMM_MEMSEG_SIZE;
+		}
+		if (range_end) {
+			if (printed < OBMM_EXPORT_POOL_DUMP_MAX)
+				pr_info("obmm_export_pool: got numa=%u pa=%pa-%pa len=%#llx\n",
+					i, &range_start, &range_end,
+					(unsigned long long)(range_end - range_start));
+			printed++;
+		}
+		pr_info("obmm_export_pool: numa=%u memsegs=%lu ranges=%u%s\n",
+			i, segs, printed,
+			printed > OBMM_EXPORT_POOL_DUMP_MAX ? " (truncated)" : "");
+	}
+}
+
 int alloc_export_memory_pool(struct obmm_export_region *e_reg)
 {
 	int ret;
 	unsigned int i;
 	struct mem_description_pool *desc;
 	bool allow_slow = !region_fast_alloc(&e_reg->region);
+
+	dump_export_pool_args(e_reg, allow_slow);
 
 	for (i = 0; i < e_reg->node_count; i++) {
 		if (e_reg->node_mem_size[i] == 0)
@@ -173,20 +244,27 @@ int alloc_export_memory_pool(struct obmm_export_region *e_reg)
 		}
 	}
 
-	pr_debug("export_from_pool: allocation started.\n");
+	pr_info("obmm_export_pool: calling allocate_memory_contiguous zero=1 allow_slow=%d\n",
+		allow_slow);
 	desc = &e_reg->mem_desc;
 	ret = allocate_memory_contiguous(e_reg->node_mem_size, e_reg->node_count, desc, true,
 					 allow_slow);
-	if (ret)
+	if (ret) {
+		pr_info("obmm_export_pool: allocate_memory_contiguous failed ret=%pe\n",
+			ERR_PTR(ret));
 		return ret;
-	pr_debug("export_from_pool: allocation completed. sgtable preparation started.\n");
+	}
+	dump_export_pool_result(desc, e_reg->node_count);
 
 	ret = sg_alloc_table_from_memdesc(&e_reg->sgt, desc, GFP_KERNEL);
 	if (ret) {
+		pr_info("obmm_export_pool: sg_alloc_table_from_memdesc failed ret=%pe\n",
+			ERR_PTR(ret));
 		free_memory_contiguous(desc);
 		return ret;
 	}
-	pr_debug("export_from_pool: sgtable preparation completed.\n");
+	pr_info("obmm_export_pool: done nents=%u orig_nents=%u\n",
+		e_reg->sgt.nents, e_reg->sgt.orig_nents);
 
 	return 0;
 }

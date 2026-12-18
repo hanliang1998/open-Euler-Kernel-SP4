@@ -1147,6 +1147,17 @@ struct device *ummu_core_alloc_separate_tdev(struct tdev_opt *opt, u32 *ptid);
 int ummu_sva_matt_map(struct ummu_matt_domain *matt_domain,
 		      unsigned long addr, struct sg_table *sgt,
 		      int prot);
+
+/* Physical SG entries for GPU peer memory without struct page. */
+int ummu_sva_matt_map_phys_sg(struct ummu_matt_domain *matt_domain,
+			      unsigned long addr,
+			      struct sg_table *sgt,
+			      int prot);
+
+int ummu_sva_matt_unmap_phys_sg(struct ummu_matt_domain *matt_domain,
+				unsigned long addr,
+				size_t size);
+
 /**
  * ummu_sva_matt_unmap() - unmapping interface in SVA-separated page table mode.
  * @matt_domain: page table unmapping context.

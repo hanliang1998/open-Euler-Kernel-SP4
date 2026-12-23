@@ -86,8 +86,21 @@ int main(int argc, char **argv)
 
 	if (argc > 1)
 		device_index = atoi(argv[1]);
-	if (argc > 2)
-		size = strtoull(argv[2], NULL, 0);
+	if (argc > 2) {
+		char *end = NULL;
+
+		size = strtoull(argv[2], &end, 0);
+		if (end && (*end == 'K' || *end == 'k'))
+			size *= 1024UL;
+		else if (end && (*end == 'M' || *end == 'm'))
+			size *= 1024UL * 1024UL;
+		else if (end && (*end == 'G' || *end == 'g'))
+			size *= 1024UL * 1024UL * 1024UL;
+		else if (end && *end != '\0') {
+			fprintf(stderr, "invalid size: %s\n", argv[2]);
+			return 1;
+		}
+	}
 	if (size == 0 || (size % ALIGN_2M) != 0) {
 		fprintf(stderr, "size must be a non-zero multiple of 2MB\n");
 		return 1;

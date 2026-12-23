@@ -54,6 +54,14 @@ typedef int (*obmm_nv_put_pages_persistent_t)(u64 virtual_address,
 					      struct obmm_nv_p2p_page_table *page_table,
 					      u32 flags);
 
+/* symbol_get() needs a declaration. These symbols come from nvidia.ko. */
+int nvidia_p2p_get_pages_persistent(u64 virtual_address, u64 length,
+				    struct obmm_nv_p2p_page_table **page_table,
+				    u32 flags);
+int nvidia_p2p_put_pages_persistent(u64 virtual_address,
+				    struct obmm_nv_p2p_page_table *page_table,
+				    u32 flags);
+
 bool obmm_export_gpu_enabled(void)
 {
 	return obmm_export_use_gpu == 1;

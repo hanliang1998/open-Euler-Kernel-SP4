@@ -5,15 +5,30 @@
  * Build:
  *   gcc -O2 -o obmm_gpu_alloc obmm_gpu_alloc.c -ldl
  *
- * Run, leave this process alive, then paste the printed address and length
- * into obmm_export_gpu.c.
+ * Run, leave this process alive, then export the printed length.
+ * This process pins the buffer itself, because NVIDIA only allows the
+ * allocating process to call the persistent P2P API without tokens.
  */
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+
+#define OBMM_GPU_PIN_TEST_PIN 1U
+#define OBMM_GPU_PIN_TEST_UNPIN 0U
+
+struct obmm_cmd_gpu_pin_test {
+	unsigned long long va;
+	unsigned long long length;
+	unsigned int op;
+};
+
+#define OBMM_CMD_GPU_PIN_TEST _IOW('x', 8, struct obmm_cmd_gpu_pin_test)
 
 #define ALIGN_2M (2UL * 1024UL * 1024UL)
 #define CU_POINTER_ATTRIBUTE_SYNC_MEMOPS 6
@@ -52,6 +67,22 @@ static void *load_sym(const char *name)
 		exit(1);
 	}
 	return sym;
+}
+
+static int obmm_fd = -1;
+
+static void obmm_gpu_pin(unsigned long long va, unsigned long long len, unsigned int op)
+{
+	struct obmm_cmd_gpu_pin_test cmd = {
+		.va = va,
+		.length = len,
+		.op = op,
+	};
+
+	if (ioctl(obmm_fd, OBMM_CMD_GPU_PIN_TEST, &cmd) != 0) {
+		perror(op == OBMM_GPU_PIN_TEST_PIN ? "pin GPU buffer" : "unpin GPU buffer");
+		exit(1);
+	}
 }
 
 static void load_cuda(void)
@@ -140,12 +171,23 @@ int main(int argc, char **argv)
 	printf("gpu_device=%d\n", device_index);
 	printf("obmm_gpu_export_va=0x%llx\n", (unsigned long long)aligned);
 	printf("obmm_gpu_export_len=0x%llx\n", (unsigned long long)size);
-	printf("keep this process running, then export %llu bytes\n",
+
+	obmm_fd = open("/dev/obmm", O_RDWR);
+	if (obmm_fd < 0) {
+		perror("open /dev/obmm");
+		cuMemFree(raw);
+		return 1;
+	}
+
+	obmm_gpu_pin(aligned, size, OBMM_GPU_PIN_TEST_PIN);
+	printf("pinned in this process, then export %llu bytes\n",
 	       (unsigned long long)size);
-	printf("press Enter to free the GPU buffer and exit\n");
+	printf("press Enter to unpin the GPU buffer and exit\n");
 	fflush(stdout);
 	getchar();
 
+	obmm_gpu_pin(aligned, size, OBMM_GPU_PIN_TEST_UNPIN);
+	close(obmm_fd);
 	cuMemFree(raw);
 	return 0;
 }

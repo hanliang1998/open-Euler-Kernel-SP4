@@ -18,6 +18,8 @@ void free_export_memory_gpu(struct obmm_export_region *e_reg);
 int map_export_memory_gpu(struct obmm_export_region *e_reg);
 void unmap_export_memory_gpu(struct obmm_export_region *e_reg);
 bool obmm_export_gpu_enabled(void);
+int obmm_gpu_pin_test(u64 va, u64 len);
+int obmm_gpu_unpin_test(void);
 int obmm_unexport_common(struct obmm_export_region *e_reg);
 int obmm_export_from_pool(struct obmm_cmd_export *cmd_export);
 int obmm_export_pid(struct obmm_cmd_export_pid *export_pid);

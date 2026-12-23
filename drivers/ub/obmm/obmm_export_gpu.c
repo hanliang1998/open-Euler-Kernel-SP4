@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * Test path: export a CUDA buffer whose virtual address is hardcoded below.
+ * Test path: export a CUDA buffer pinned by obmm_gpu_alloc.
  * The CUDA program must keep that allocation alive until unexport.
+ * Pinning must happen in the allocating process. NVIDIA rejects a
+ * token-less persistent pin issued from any other process.
  */
 
 #include <linux/kernel.h>
@@ -9,6 +11,8 @@
 #include <linux/dma-mapping.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/mutex.h>
+#include <linux/sched.h>
 
 #include "obmm_core.h"
 #include "obmm_export.h"
@@ -16,14 +20,14 @@
 /*
  * Test switch. Change to 1, rebuild obmm.ko and reload it.
  * 0 keeps the original host memory-pool export.
- * 1 exports the GPU buffer described by the two values below.
+ * 1 exports the GPU buffer pinned by obmm_gpu_alloc.
  */
 int obmm_export_use_gpu = 0;
 
-/* Paste the aligned GPU virtual address printed by obmm_gpu_alloc. */
+/* Updated by the pin ioctl. Kept for log visibility. */
 unsigned long long obmm_gpu_export_va = 0;
 
-/* Paste the byte length printed by obmm_gpu_alloc. It must equal the export size. */
+/* Updated by the pin ioctl. The export size must equal this length. */
 unsigned long long obmm_gpu_export_len = 0;
 
 #define OBMM_GPU_PAGE_SHIFT_64K 16
@@ -97,8 +101,6 @@ static int obmm_gpu_check_contig(struct obmm_nv_p2p_page_table *table, size_t pa
 			pr_err("obmm_export_gpu: page table entry %u is NULL\n", i);
 			return -EINVAL;
 		}
-		pr_info("obmm_export_gpu: page[%u] pa=0x%llx\n", i,
-			table->pages[i]->physical_address);
 		if (table->pages[i]->physical_address != expected) {
 			pr_err("obmm_export_gpu: GPU pages are not physically contiguous at entry %u\n",
 			       i);
@@ -106,10 +108,33 @@ static int obmm_gpu_check_contig(struct obmm_nv_p2p_page_table *table, size_t pa
 		}
 		expected += page_size;
 	}
+	pr_info("obmm_export_gpu: contiguous pa=0x%llx pages=%u page_size=0x%zx\n",
+		(unsigned long long)*pa_base, table->entries, page_size);
 	return 0;
 }
 
-int alloc_export_memory_gpu(struct obmm_export_region *e_reg)
+static DEFINE_MUTEX(obmm_gpu_pin_lock);
+static bool obmm_gpu_pinned;
+static pid_t obmm_gpu_pin_pid;
+static u64 obmm_gpu_pin_va;
+static u64 obmm_gpu_pin_len;
+static void *obmm_gpu_pin_table;
+static phys_addr_t obmm_gpu_pin_pa;
+
+static void obmm_gpu_put_pages(u64 va, void *page_table)
+{
+	obmm_nv_put_pages_persistent_t put_pages;
+
+	put_pages = symbol_get(nvidia_p2p_put_pages_persistent);
+	if (!put_pages) {
+		pr_err("obmm_export_gpu: nvidia_p2p_put_pages_persistent is unavailable\n");
+		return;
+	}
+	put_pages(va, page_table, 0);
+	symbol_put(nvidia_p2p_put_pages_persistent);
+}
+
+int obmm_gpu_pin_test(u64 va, u64 len)
 {
 	obmm_nv_get_pages_persistent_t get_pages;
 	struct obmm_nv_p2p_page_table *table = NULL;
@@ -117,32 +142,34 @@ int alloc_export_memory_gpu(struct obmm_export_region *e_reg)
 	phys_addr_t pa_base;
 	int ret;
 
-	if (!obmm_gpu_export_va || !obmm_gpu_export_len) {
-		pr_err("obmm_export_gpu: set obmm_gpu_export_va and obmm_gpu_export_len first\n");
+	if (!va || !len)
 		return -EINVAL;
-	}
-	if (!IS_ALIGNED(obmm_gpu_export_va, OBMM_GPU_PAGE_SIZE_64K) ||
-	    !IS_ALIGNED(obmm_gpu_export_len, OBMM_GPU_PAGE_SIZE_64K)) {
+	if (!IS_ALIGNED(va, OBMM_GPU_PAGE_SIZE_64K) ||
+	    !IS_ALIGNED(len, OBMM_GPU_PAGE_SIZE_64K)) {
 		pr_err("obmm_export_gpu: va and length must be 64KB aligned\n");
 		return -EINVAL;
 	}
-	if (e_reg->region.mem_size != obmm_gpu_export_len) {
-		pr_err("obmm_export_gpu: export size 0x%llx does not match hardcoded length 0x%llx\n",
-		       e_reg->region.mem_size, obmm_gpu_export_len);
-		return -EINVAL;
+
+	mutex_lock(&obmm_gpu_pin_lock);
+	if (obmm_gpu_pinned) {
+		ret = (obmm_gpu_pin_va == va && obmm_gpu_pin_len == len) ? 0 : -EBUSY;
+		mutex_unlock(&obmm_gpu_pin_lock);
+		return ret;
 	}
 
 	get_pages = symbol_get(nvidia_p2p_get_pages_persistent);
 	if (!get_pages) {
+		mutex_unlock(&obmm_gpu_pin_lock);
 		pr_err("obmm_export_gpu: nvidia_p2p_get_pages_persistent is unavailable\n");
 		return -ENODEV;
 	}
 
-	pr_info("obmm_export_gpu: pin va=0x%llx len=0x%llx\n",
-		obmm_gpu_export_va, obmm_gpu_export_len);
-	ret = get_pages(obmm_gpu_export_va, obmm_gpu_export_len, &table, 0);
+	pr_info("obmm_export_gpu: pin va=0x%llx len=0x%llx pid=%d\n",
+		va, len, current->pid);
+	ret = get_pages(va, len, &table, 0);
 	symbol_put(nvidia_p2p_get_pages_persistent);
 	if (ret) {
+		mutex_unlock(&obmm_gpu_pin_lock);
 		pr_err("obmm_export_gpu: pin failed ret=%pe\n", ERR_PTR(ret));
 		return ret;
 	}
@@ -163,26 +190,77 @@ int alloc_export_memory_gpu(struct obmm_export_region *e_reg)
 	if (ret)
 		goto err_put;
 
-	e_reg->from_gpu = true;
-	e_reg->gpu_va = obmm_gpu_export_va;
-	e_reg->gpu_page_table = table;
-	e_reg->gpu_contig_pa = pa_base;
-	e_reg->gpu_contig_len = obmm_gpu_export_len;
-	pr_info("obmm_export_gpu: pinned pa=0x%llx len=0x%lx pages=%u page_size=0x%zx\n",
-		(unsigned long long)pa_base, e_reg->gpu_contig_len, table->entries, page_size);
+	obmm_gpu_pinned = true;
+	obmm_gpu_pin_pid = current->pid;
+	obmm_gpu_pin_va = va;
+	obmm_gpu_pin_len = len;
+	obmm_gpu_pin_table = table;
+	obmm_gpu_pin_pa = pa_base;
+	obmm_gpu_export_va = va;
+	obmm_gpu_export_len = len;
+	mutex_unlock(&obmm_gpu_pin_lock);
+
+	pr_info("obmm_export_gpu: pinned pa=0x%llx len=0x%llx pages=%u\n",
+		(unsigned long long)pa_base, len, table->entries);
 	return 0;
 
 err_put:
-	{
-		obmm_nv_put_pages_persistent_t put_pages;
-
-		put_pages = symbol_get(nvidia_p2p_put_pages_persistent);
-		if (put_pages) {
-			put_pages(obmm_gpu_export_va, table, 0);
-			symbol_put(nvidia_p2p_put_pages_persistent);
-		}
-	}
+	obmm_gpu_put_pages(va, table);
+	mutex_unlock(&obmm_gpu_pin_lock);
 	return ret;
+}
+
+int obmm_gpu_unpin_test(void)
+{
+	void *table;
+	u64 va;
+
+	mutex_lock(&obmm_gpu_pin_lock);
+	if (!obmm_gpu_pinned) {
+		mutex_unlock(&obmm_gpu_pin_lock);
+		return 0;
+	}
+
+	table = obmm_gpu_pin_table;
+	va = obmm_gpu_pin_va;
+	obmm_gpu_pinned = false;
+	obmm_gpu_pin_table = NULL;
+	obmm_gpu_pin_va = 0;
+	obmm_gpu_pin_len = 0;
+	obmm_gpu_pin_pa = 0;
+	obmm_gpu_pin_pid = 0;
+	mutex_unlock(&obmm_gpu_pin_lock);
+
+	obmm_gpu_put_pages(va, table);
+	pr_info("obmm_export_gpu: unpinned va=0x%llx\n", va);
+	return 0;
+}
+
+int alloc_export_memory_gpu(struct obmm_export_region *e_reg)
+{
+	mutex_lock(&obmm_gpu_pin_lock);
+	if (!obmm_gpu_pinned || !obmm_gpu_pin_table) {
+		mutex_unlock(&obmm_gpu_pin_lock);
+		pr_err("obmm_export_gpu: run the new obmm_gpu_alloc first so it can pin the buffer\n");
+		return -EINVAL;
+	}
+	if (e_reg->region.mem_size != obmm_gpu_pin_len) {
+		pr_err("obmm_export_gpu: export size 0x%llx does not match pinned length 0x%llx\n",
+		       e_reg->region.mem_size, obmm_gpu_pin_len);
+		mutex_unlock(&obmm_gpu_pin_lock);
+		return -EINVAL;
+	}
+
+	e_reg->from_gpu = true;
+	e_reg->gpu_va = obmm_gpu_pin_va;
+	e_reg->gpu_page_table = obmm_gpu_pin_table;
+	e_reg->gpu_contig_pa = obmm_gpu_pin_pa;
+	e_reg->gpu_contig_len = obmm_gpu_pin_len;
+	pr_info("obmm_export_gpu: export uses pinned va=0x%llx pa=0x%llx len=0x%llx pid=%d\n",
+		obmm_gpu_pin_va, (unsigned long long)obmm_gpu_pin_pa,
+		obmm_gpu_pin_len, obmm_gpu_pin_pid);
+	mutex_unlock(&obmm_gpu_pin_lock);
+	return 0;
 }
 
 int map_export_memory_gpu(struct obmm_export_region *e_reg)
@@ -220,18 +298,10 @@ void unmap_export_memory_gpu(struct obmm_export_region *e_reg)
 
 void free_export_memory_gpu(struct obmm_export_region *e_reg)
 {
-	obmm_nv_put_pages_persistent_t put_pages;
-
-	if (!e_reg->from_gpu || !e_reg->gpu_page_table)
+	if (!e_reg->from_gpu)
 		return;
 
-	put_pages = symbol_get(nvidia_p2p_put_pages_persistent);
-	if (!put_pages) {
-		pr_err("obmm_export_gpu: nvidia_p2p_put_pages_persistent is unavailable\n");
-		return;
-	}
-	put_pages(e_reg->gpu_va, e_reg->gpu_page_table, 0);
-	symbol_put(nvidia_p2p_put_pages_persistent);
+	/* The allocating process owns the persistent pin. */
 	e_reg->gpu_page_table = NULL;
-	pr_info("obmm_export_gpu: unpinned va=0x%llx\n", e_reg->gpu_va);
+	pr_info("obmm_export_gpu: export released va=0x%llx\n", e_reg->gpu_va);
 }

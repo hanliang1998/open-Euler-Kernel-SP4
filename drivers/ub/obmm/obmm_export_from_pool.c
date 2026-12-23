@@ -185,7 +185,7 @@ static void dump_export_pool_result(const struct mem_description_pool *desc,
 {
 	unsigned int i, printed;
 	unsigned long segs;
-	phys_addr_t range_start, range_end;
+	phys_addr_t range_end;
 	struct memseg_node *node;
 
 	for (i = 0; i < node_count && i < OBMM_MAX_LOCAL_NUMA_NODES; i++) {
@@ -194,7 +194,6 @@ static void dump_export_pool_result(const struct mem_description_pool *desc,
 
 		printed = 0;
 		segs = 0;
-		range_start = 0;
 		range_end = 0;
 		list_for_each_entry(node, &desc->head[i], list) {
 			segs++;
@@ -202,23 +201,12 @@ static void dump_export_pool_result(const struct mem_description_pool *desc,
 				range_end += OBMM_MEMSEG_SIZE;
 				continue;
 			}
-			if (range_end) {
-				if (printed < OBMM_EXPORT_POOL_DUMP_MAX)
-					pr_info("obmm_export_pool: got numa=%u pa=%pa-%pa len=%#llx\n",
-						i, &range_start, &range_end,
-						(unsigned long long)(range_end - range_start));
+			if (range_end)
 				printed++;
-			}
-			range_start = node->addr;
 			range_end = node->addr + OBMM_MEMSEG_SIZE;
 		}
-		if (range_end) {
-			if (printed < OBMM_EXPORT_POOL_DUMP_MAX)
-				pr_info("obmm_export_pool: got numa=%u pa=%pa-%pa len=%#llx\n",
-					i, &range_start, &range_end,
-					(unsigned long long)(range_end - range_start));
+		if (range_end)
 			printed++;
-		}
 		pr_info("obmm_export_pool: numa=%u memsegs=%lu ranges=%u%s\n",
 			i, segs, printed,
 			printed > OBMM_EXPORT_POOL_DUMP_MAX ? " (truncated)" : "");

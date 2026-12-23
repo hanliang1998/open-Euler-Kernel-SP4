@@ -1,0 +1,138 @@
+/*
+ * Allocate a 2MB-aligned GPU buffer with the CUDA driver library.
+ * This does not need nvcc. The NVIDIA driver must already be loaded.
+ *
+ * Build:
+ *   gcc -O2 -o obmm_gpu_alloc obmm_gpu_alloc.c -ldl
+ *
+ * Run, leave this process alive, then paste the printed address and length
+ * into obmm_export_gpu.c.
+ */
+
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ALIGN_2M (2UL * 1024UL * 1024UL)
+#define CU_POINTER_ATTRIBUTE_SYNC_MEMOPS 6
+
+typedef int CUresult;
+typedef int CUdevice;
+typedef unsigned long long CUdeviceptr;
+typedef void *CUcontext;
+
+static void *cuda;
+static CUresult (*cuInit)(unsigned int);
+static CUresult (*cuDeviceGet)(CUdevice *, int);
+static CUresult (*cuDevicePrimaryCtxRetain)(CUcontext *, CUdevice);
+static CUresult (*cuCtxSetCurrent)(CUcontext);
+static CUresult (*cuMemAlloc)(CUdeviceptr *, size_t);
+static CUresult (*cuMemFree)(CUdeviceptr);
+static CUresult (*cuPointerSetAttribute)(const void *, int, CUdeviceptr);
+static CUresult (*cuGetErrorName)(CUresult, const char **);
+
+static void die_cu(const char *what, CUresult err)
+{
+	const char *name = "unknown";
+
+	if (cuGetErrorName)
+		cuGetErrorName(err, &name);
+	fprintf(stderr, "%s failed: %s (%d)\n", what, name, err);
+	exit(1);
+}
+
+static void *load_sym(const char *name)
+{
+	void *sym = dlsym(cuda, name);
+
+	if (!sym) {
+		fprintf(stderr, "missing symbol %s in libcuda.so.1\n", name);
+		exit(1);
+	}
+	return sym;
+}
+
+static void load_cuda(void)
+{
+	cuda = dlopen("libcuda.so.1", RTLD_NOW);
+	if (!cuda) {
+		fprintf(stderr, "dlopen libcuda.so.1 failed: %s\n", dlerror());
+		exit(1);
+	}
+
+	cuInit = load_sym("cuInit");
+	cuDeviceGet = load_sym("cuDeviceGet");
+	cuDevicePrimaryCtxRetain = load_sym("cuDevicePrimaryCtxRetain");
+	cuCtxSetCurrent = load_sym("cuCtxSetCurrent");
+	cuMemAlloc = load_sym("cuMemAlloc_v2");
+	cuMemFree = load_sym("cuMemFree_v2");
+	cuPointerSetAttribute = load_sym("cuPointerSetAttribute");
+	cuGetErrorName = load_sym("cuGetErrorName");
+}
+
+int main(int argc, char **argv)
+{
+	int device_index = 0;
+	size_t size = 128UL * 1024UL * 1024UL;
+	size_t alloc_size;
+	CUdevice device;
+	CUcontext ctx;
+	CUdeviceptr raw = 0;
+	CUdeviceptr aligned;
+	unsigned int sync_memops = 1;
+	CUresult ret;
+
+	if (argc > 1)
+		device_index = atoi(argv[1]);
+	if (argc > 2)
+		size = strtoull(argv[2], NULL, 0);
+	if (size == 0 || (size % ALIGN_2M) != 0) {
+		fprintf(stderr, "size must be a non-zero multiple of 2MB\n");
+		return 1;
+	}
+
+	load_cuda();
+
+	ret = cuInit(0);
+	if (ret)
+		die_cu("cuInit", ret);
+	ret = cuDeviceGet(&device, device_index);
+	if (ret)
+		die_cu("cuDeviceGet", ret);
+	ret = cuDevicePrimaryCtxRetain(&ctx, device);
+	if (ret)
+		die_cu("cuDevicePrimaryCtxRetain", ret);
+	ret = cuCtxSetCurrent(ctx);
+	if (ret)
+		die_cu("cuCtxSetCurrent", ret);
+
+	alloc_size = size + ALIGN_2M;
+	ret = cuMemAlloc(&raw, alloc_size);
+	if (ret)
+		die_cu("cuMemAlloc", ret);
+
+	aligned = (raw + ALIGN_2M - 1) & ~(CUdeviceptr)(ALIGN_2M - 1);
+	if (aligned + size > raw + alloc_size) {
+		fprintf(stderr, "aligned range exceeds the CUDA allocation\n");
+		cuMemFree(raw);
+		return 1;
+	}
+
+	ret = cuPointerSetAttribute(&sync_memops, CU_POINTER_ATTRIBUTE_SYNC_MEMOPS, aligned);
+	if (ret)
+		die_cu("cuPointerSetAttribute", ret);
+
+	printf("gpu_device=%d\n", device_index);
+	printf("obmm_gpu_export_va=0x%llx\n", (unsigned long long)aligned);
+	printf("obmm_gpu_export_len=0x%llx\n", (unsigned long long)size);
+	printf("keep this process running, then export %llu bytes\n",
+	       (unsigned long long)size);
+	printf("press Enter to free the GPU buffer and exit\n");
+	fflush(stdout);
+	getchar();
+
+	cuMemFree(raw);
+	return 0;
+}

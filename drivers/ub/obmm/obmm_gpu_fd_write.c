@@ -1,5 +1,7 @@
 /*
- * Write a known pattern into fd-type OBMM memory with a non-cacheable mapping.
+ * Write a known pattern into fd-type OBMM memory.
+ * Prefer a non-cacheable O_SYNC mapping. If the region only allows cacheable
+ * mapping, fall back to a cacheable mapping and flush it after writing.
  * Run this on the importer after:
  *   ubsectl create memory -t fd -s 128M -n gpu_fd
  *
@@ -18,14 +20,29 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
 #define GPU_TEST_MAGIC 0x4750554d454d3031ULL
 #define MAX_IDS 64
 
+#define OBMM_SHM_MEM_NORMAL 0x1
+#define OBMM_SHM_MEM_READWRITE 0x8
+#define OBMM_SHM_CACHE_WB_INVAL 0x2
+
+struct obmm_cmd_update_range {
+	unsigned long long start;
+	unsigned long long end;
+	unsigned char mem_state;
+	unsigned char cache_ops;
+} __attribute__((aligned(8)));
+
+#define OBMM_SHMDEV_UPDATE_RANGE _IOW('X', 0, struct obmm_cmd_update_range)
+
 struct mapped_region {
 	int fd;
+	int cacheable;
 	size_t size;
 	unsigned long long *buf;
 };
@@ -111,19 +128,45 @@ int main(int argc, char **argv)
 
 		snprintf(path, sizeof(path), "/dev/obmm_shmdev%d", ids[i]);
 		regions[i].fd = open(path, O_RDWR | O_SYNC);
+		regions[i].cacheable = 0;
+		if (regions[i].fd < 0 && errno == EPERM) {
+			printf("%s rejected O_SYNC, falling back to cacheable mapping\n", path);
+			regions[i].fd = open(path, O_RDWR);
+			regions[i].cacheable = 1;
+		}
 		if (regions[i].fd < 0) {
 			perror(path);
 			return 1;
 		}
 
-		regions[i].buf = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
-				      regions[i].fd, 0);
-		if (regions[i].buf == MAP_FAILED) {
-			perror("mmap");
-			return 1;
+		if (regions[i].cacheable) {
+			struct obmm_cmd_update_range range;
+
+			regions[i].buf = mmap(NULL, size, PROT_NONE, MAP_SHARED,
+					      regions[i].fd, 0);
+			if (regions[i].buf == MAP_FAILED) {
+				perror("mmap");
+				return 1;
+			}
+			range.start = (unsigned long long)(uintptr_t)regions[i].buf;
+			range.end = range.start + size;
+			range.mem_state = OBMM_SHM_MEM_NORMAL | OBMM_SHM_MEM_READWRITE;
+			range.cache_ops = OBMM_SHM_CACHE_WB_INVAL;
+			if (ioctl(regions[i].fd, OBMM_SHMDEV_UPDATE_RANGE, &range) != 0) {
+				perror("set cacheable readwrite");
+				return 1;
+			}
+			printf("mapped %s size=0x%zx cacheable\n", path, size);
+		} else {
+			regions[i].buf = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+					      regions[i].fd, 0);
+			if (regions[i].buf == MAP_FAILED) {
+				perror("mmap");
+				return 1;
+			}
+			printf("mapped %s size=0x%zx with O_SYNC\n", path, size);
 		}
 		regions[i].size = size;
-		printf("mapped %s size=0x%zx with O_SYNC\n", path, size);
 	}
 
 	for (i = 0; i < count; i++) {
@@ -133,7 +176,26 @@ int main(int argc, char **argv)
 		for (j = 0; j < words; j++)
 			regions[i].buf[j] = GPU_TEST_MAGIC ^ word++;
 	}
+#if defined(__aarch64__)
 	__asm__ volatile("dsb sy" ::: "memory");
+#else
+	__sync_synchronize();
+#endif
+
+	for (i = 0; i < count; i++) {
+		struct obmm_cmd_update_range range;
+
+		if (!regions[i].cacheable)
+			continue;
+		range.start = (unsigned long long)(uintptr_t)regions[i].buf;
+		range.end = range.start + regions[i].size;
+		range.mem_state = OBMM_SHM_MEM_NORMAL | OBMM_SHM_MEM_READWRITE;
+		range.cache_ops = OBMM_SHM_CACHE_WB_INVAL;
+		if (ioctl(regions[i].fd, OBMM_SHMDEV_UPDATE_RANGE, &range) != 0) {
+			perror("flush cacheable mapping");
+			return 1;
+		}
+	}
 
 	/* A non-posted read helps the previous writes become visible. */
 	printf("wrote %llu words, first=0x%llx last=0x%llx\n",

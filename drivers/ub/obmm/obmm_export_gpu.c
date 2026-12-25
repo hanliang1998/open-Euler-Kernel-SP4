@@ -14,6 +14,7 @@
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
+#include <linux/sizes.h>
 
 #include <linux/ummu_core.h>
 
@@ -287,19 +288,68 @@ static int obmm_gpu_build_phys_sgt(struct obmm_export_region *e_reg)
 }
 
 /*
- * Map GPU physical addresses onto the OBMM token device domain.
- * Same address handling as the UMMU physical-SG path: take PA from
- * sg_dma_address(), require no struct page, and map with IOMMU_MMIO.
+ * UBMEM-MMU accepts one contiguous mapping per domain, and both the
+ * physical address and size must be aligned to 2MB. GPU pages are 64KB,
+ * so coalesce the physical scatterlist and map that single range.
  */
+static int obmm_gpu_phys_sg_range(struct obmm_export_region *e_reg,
+				  phys_addr_t *pa, size_t *len)
+{
+	struct scatterlist *sg;
+	phys_addr_t start = 0;
+	phys_addr_t next = 0;
+	size_t total = 0;
+	int i;
+
+	for_each_sg(e_reg->sgt.sgl, sg, e_reg->sgt.nents, i) {
+		phys_addr_t entry_pa = (phys_addr_t)sg_dma_address(sg);
+		size_t entry_len = sg_dma_len(sg);
+
+		if (sg_page(sg)) {
+			pr_err("obmm_export_gpu: phys sg entry %d still has a page\n", i);
+			return -EINVAL;
+		}
+		if (!entry_len) {
+			pr_err("obmm_export_gpu: phys sg entry %d has zero length\n", i);
+			return -EINVAL;
+		}
+		if (i == 0) {
+			start = entry_pa;
+		} else if (entry_pa != next) {
+			pr_err("obmm_export_gpu: GPU physical range is not contiguous at entry %d\n",
+			       i);
+			return -EOPNOTSUPP;
+		}
+		next = entry_pa + entry_len;
+		total += entry_len;
+	}
+
+	if (!total || total != e_reg->gpu_contig_len || start != e_reg->gpu_contig_pa) {
+		pr_err("obmm_export_gpu: phys sg range does not match pinned GPU buffer\n");
+		return -EINVAL;
+	}
+
+	*pa = start;
+	*len = total;
+	return 0;
+}
+
 static int obmm_gpu_map_phys_sg(struct obmm_export_region *e_reg, unsigned long iova)
 {
 	struct iommu_domain *domain;
-	struct scatterlist *sg;
-	unsigned long cur_iova = iova;
-	size_t done = 0;
-	int prot;
-	int ret = 0;
-	int i;
+	phys_addr_t pa;
+	size_t len;
+	int ret;
+
+	ret = obmm_gpu_phys_sg_range(e_reg, &pa, &len);
+	if (ret)
+		return ret;
+
+	if (!IS_ALIGNED(iova | pa | len, SZ_2M)) {
+		pr_err("obmm_export_gpu: GPU map is not 2MB aligned iova=0x%lx pa=0x%llx len=0x%zx\n",
+		       iova, (unsigned long long)pa, len);
+		return -EINVAL;
+	}
 
 	domain = iommu_get_domain_for_dev(e_reg->ummu_dev);
 	if (!domain) {
@@ -307,51 +357,17 @@ static int obmm_gpu_map_phys_sg(struct obmm_export_region *e_reg, unsigned long 
 		return -ENOENT;
 	}
 
-	prot = IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO;
-
-	for_each_sg(e_reg->sgt.sgl, sg, e_reg->sgt.nents, i) {
-		phys_addr_t pa = (phys_addr_t)sg_dma_address(sg);
-		size_t len = sg_dma_len(sg);
-		phys_addr_t translated;
-
-		if (sg_page(sg)) {
-			pr_err("obmm_export_gpu: phys sg entry %d still has a page\n", i);
-			ret = -EINVAL;
-			goto rollback;
-		}
-		if (!len) {
-			pr_err("obmm_export_gpu: phys sg entry %d has zero length\n", i);
-			ret = -EINVAL;
-			goto rollback;
-		}
-
-		ret = iommu_map(domain, cur_iova, pa, len, prot, GFP_KERNEL);
-		if (ret) {
-			pr_err("obmm_export_gpu: iommu_map failed entry=%d iova=0x%lx pa=0x%llx len=0x%zx ret=%pe\n",
-			       i, cur_iova, (unsigned long long)pa, len, ERR_PTR(ret));
-			goto rollback;
-		}
-
-		translated = iommu_iova_to_phys(domain, cur_iova);
-		if (translated != pa) {
-			pr_err("obmm_export_gpu: phys sg verify mismatch iova=0x%lx expected=0x%llx actual=0x%llx\n",
-			       cur_iova, (unsigned long long)pa,
-			       (unsigned long long)translated);
-			done += len;
-			ret = -EFAULT;
-			goto rollback;
-		}
-
-		cur_iova += len;
-		done += len;
+	ret = iommu_map(domain, iova, pa, len,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO, GFP_KERNEL);
+	if (ret) {
+		pr_err("obmm_export_gpu: iommu_map failed iova=0x%lx pa=0x%llx len=0x%zx ret=%pe\n",
+		       iova, (unsigned long long)pa, len, ERR_PTR(ret));
+		return ret;
 	}
 
+	pr_info("obmm_export_gpu: mapped contiguous phys range iova=0x%lx pa=0x%llx len=0x%zx\n",
+		iova, (unsigned long long)pa, len);
 	return 0;
-
-rollback:
-	if (done)
-		iommu_unmap(domain, iova, done);
-	return ret;
 }
 
 static void obmm_gpu_unmap_phys_sg(struct obmm_export_region *e_reg)

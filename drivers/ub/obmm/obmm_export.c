@@ -83,8 +83,8 @@ static int setup_ummu(struct obmm_export_region *e_reg)
 		 dev_name(e_reg->ummu_dev));
 
 	/*
-	 * DMA mapping follows the two UMMU paths:
-	 * GPU physical SG without struct page, or page-backed sg_table.
+	 * Host memory uses a page-backed sg_table.
+	 * GPU memory uses a physical scatterlist and MMIO mapping.
 	 */
 	if (e_reg->from_gpu) {
 		retval = map_export_memory_gpu(e_reg);

@@ -14,13 +14,8 @@
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
-#include <linux/string.h>
 
 #include <linux/ummu_core.h>
-
-#if !IS_ENABLED(CONFIG_UB_UMMU_SVA_SEPARATED_PAGES)
-#error "GPU physical SG mapping needs CONFIG_UB_UMMU_SVA_SEPARATED_PAGES"
-#endif
 
 #include "obmm_core.h"
 #include "obmm_export.h"
@@ -247,8 +242,7 @@ int obmm_gpu_unpin_test(void)
 /*
  * Build a physical scatterlist for GPU BAR pages.
  * These pages have no struct page, so the PA is stored in sg_dma_address()
- * and sg_page() stays NULL. That is the layout expected by
- * ummu_sva_matt_map_phys_sg().
+ * and sg_page() stays NULL.
  */
 static int obmm_gpu_build_phys_sgt(struct obmm_export_region *e_reg)
 {
@@ -292,20 +286,19 @@ static int obmm_gpu_build_phys_sgt(struct obmm_export_region *e_reg)
 	return 0;
 }
 
-static void obmm_gpu_fill_matt_domain(struct obmm_export_region *e_reg,
-				      struct ummu_matt_domain *domain)
-{
-	memset(domain, 0, sizeof(*domain));
-	domain->l_tid = e_reg->tokenid;
-	domain->r_tid = UMMU_INVALID_TID;
-	domain->mm = NULL;
-}
-
-static int obmm_gpu_verify_phys_sg(struct obmm_export_region *e_reg)
+/*
+ * Map GPU physical addresses onto the OBMM token device domain.
+ * Same address handling as the UMMU physical-SG path: take PA from
+ * sg_dma_address(), require no struct page, and map with IOMMU_MMIO.
+ */
+static int obmm_gpu_map_phys_sg(struct obmm_export_region *e_reg, unsigned long iova)
 {
 	struct iommu_domain *domain;
 	struct scatterlist *sg;
-	unsigned long cur_iova = e_reg->uba;
+	unsigned long cur_iova = iova;
+	size_t done = 0;
+	int prot;
+	int ret = 0;
 	int i;
 
 	domain = iommu_get_domain_for_dev(e_reg->ummu_dev);
@@ -314,19 +307,68 @@ static int obmm_gpu_verify_phys_sg(struct obmm_export_region *e_reg)
 		return -ENOENT;
 	}
 
+	prot = IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO;
+
 	for_each_sg(e_reg->sgt.sgl, sg, e_reg->sgt.nents, i) {
 		phys_addr_t pa = (phys_addr_t)sg_dma_address(sg);
-		phys_addr_t translated = iommu_iova_to_phys(domain, cur_iova);
+		size_t len = sg_dma_len(sg);
+		phys_addr_t translated;
 
+		if (sg_page(sg)) {
+			pr_err("obmm_export_gpu: phys sg entry %d still has a page\n", i);
+			ret = -EINVAL;
+			goto rollback;
+		}
+		if (!len) {
+			pr_err("obmm_export_gpu: phys sg entry %d has zero length\n", i);
+			ret = -EINVAL;
+			goto rollback;
+		}
+
+		ret = iommu_map(domain, cur_iova, pa, len, prot, GFP_KERNEL);
+		if (ret) {
+			pr_err("obmm_export_gpu: iommu_map failed entry=%d iova=0x%lx pa=0x%llx len=0x%zx ret=%pe\n",
+			       i, cur_iova, (unsigned long long)pa, len, ERR_PTR(ret));
+			goto rollback;
+		}
+
+		translated = iommu_iova_to_phys(domain, cur_iova);
 		if (translated != pa) {
 			pr_err("obmm_export_gpu: phys sg verify mismatch iova=0x%lx expected=0x%llx actual=0x%llx\n",
 			       cur_iova, (unsigned long long)pa,
 			       (unsigned long long)translated);
-			return -EFAULT;
+			done += len;
+			ret = -EFAULT;
+			goto rollback;
 		}
-		cur_iova += sg_dma_len(sg);
+
+		cur_iova += len;
+		done += len;
 	}
+
 	return 0;
+
+rollback:
+	if (done)
+		iommu_unmap(domain, iova, done);
+	return ret;
+}
+
+static void obmm_gpu_unmap_phys_sg(struct obmm_export_region *e_reg)
+{
+	struct iommu_domain *domain;
+	size_t unmapped;
+
+	domain = iommu_get_domain_for_dev(e_reg->ummu_dev);
+	if (!domain) {
+		pr_err("obmm_export_gpu: no IOMMU domain when unmapping GPU memory\n");
+		return;
+	}
+
+	unmapped = iommu_unmap(domain, e_reg->gpu_dma, e_reg->gpu_contig_len);
+	if (unmapped != e_reg->gpu_contig_len)
+		pr_err("obmm_export_gpu: iommu_unmap incomplete expected=0x%lx actual=0x%zx\n",
+		       e_reg->gpu_contig_len, unmapped);
 }
 
 int alloc_export_memory_gpu(struct obmm_export_region *e_reg)
@@ -367,7 +409,6 @@ int alloc_export_memory_gpu(struct obmm_export_region *e_reg)
 
 int map_export_memory_gpu(struct obmm_export_region *e_reg)
 {
-	struct ummu_matt_domain domain;
 	struct iova_slot *slot;
 	dma_addr_t iova = 0;
 	size_t iova_size = 0;
@@ -388,12 +429,9 @@ int map_export_memory_gpu(struct obmm_export_region *e_reg)
 		return -ENOMEM;
 	}
 
-	obmm_gpu_fill_matt_domain(e_reg, &domain);
-	ret = ummu_sva_matt_map_phys_sg(&domain, iova, &e_reg->sgt,
-					IOMMU_READ | IOMMU_WRITE);
+	ret = obmm_gpu_map_phys_sg(e_reg, iova);
 	if (ret) {
-		pr_err("obmm_export_gpu: ummu_sva_matt_map_phys_sg failed ret=%pe\n",
-		       ERR_PTR(ret));
+		pr_err("obmm_export_gpu: map phys sg failed ret=%pe\n", ERR_PTR(ret));
 		dma_free_iova(slot);
 		return ret;
 	}
@@ -401,13 +439,6 @@ int map_export_memory_gpu(struct obmm_export_region *e_reg)
 	e_reg->gpu_iova_slot = slot;
 	e_reg->gpu_dma = iova;
 	e_reg->uba = iova;
-
-	ret = obmm_gpu_verify_phys_sg(e_reg);
-	if (ret) {
-		unmap_export_memory_gpu(e_reg);
-		return ret;
-	}
-
 	pr_info("obmm_export_gpu: mapped phys sg pa=0x%llx uba=0x%llx len=0x%lx nents=%u\n",
 		(unsigned long long)e_reg->gpu_contig_pa, (unsigned long long)e_reg->uba,
 		e_reg->gpu_contig_len, e_reg->sgt.nents);
@@ -416,18 +447,10 @@ int map_export_memory_gpu(struct obmm_export_region *e_reg)
 
 void unmap_export_memory_gpu(struct obmm_export_region *e_reg)
 {
-	struct ummu_matt_domain domain;
-	int ret;
-
 	if (!e_reg->from_gpu || !e_reg->gpu_iova_slot)
 		return;
 
-	obmm_gpu_fill_matt_domain(e_reg, &domain);
-	ret = ummu_sva_matt_unmap_phys_sg(&domain, e_reg->gpu_dma, e_reg->gpu_contig_len);
-	if (ret)
-		pr_err("obmm_export_gpu: ummu_sva_matt_unmap_phys_sg failed ret=%pe\n",
-		       ERR_PTR(ret));
-
+	obmm_gpu_unmap_phys_sg(e_reg);
 	dma_free_iova(e_reg->gpu_iova_slot);
 	e_reg->gpu_iova_slot = NULL;
 	e_reg->gpu_dma = 0;

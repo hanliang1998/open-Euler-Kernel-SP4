@@ -45,8 +45,11 @@ static CUresult (*cuDevicePrimaryCtxRetain)(CUcontext *, CUdevice);
 static CUresult (*cuCtxSetCurrent)(CUcontext);
 static CUresult (*cuMemAlloc)(CUdeviceptr *, size_t);
 static CUresult (*cuMemFree)(CUdeviceptr);
+static CUresult (*cuMemcpyDtoH)(void *, CUdeviceptr, size_t);
 static CUresult (*cuPointerSetAttribute)(const void *, int, CUdeviceptr);
 static CUresult (*cuGetErrorName)(CUresult, const char **);
+
+#define GPU_TEST_MAGIC 0x4750554d454d3031ULL
 
 static void die_cu(const char *what, CUresult err)
 {
@@ -99,8 +102,52 @@ static void load_cuda(void)
 	cuCtxSetCurrent = load_sym("cuCtxSetCurrent");
 	cuMemAlloc = load_sym("cuMemAlloc_v2");
 	cuMemFree = load_sym("cuMemFree_v2");
+	cuMemcpyDtoH = load_sym("cuMemcpyDtoH_v2");
 	cuPointerSetAttribute = load_sym("cuPointerSetAttribute");
 	cuGetErrorName = load_sym("cuGetErrorName");
+}
+
+static void verify_gpu_pattern(CUdeviceptr va, size_t size)
+{
+	unsigned long long *host;
+	size_t words = size / sizeof(*host);
+	size_t i;
+	size_t bad = 0;
+	CUresult ret;
+
+	host = malloc(size);
+	if (!host) {
+		fprintf(stderr, "malloc host buffer failed\n");
+		return;
+	}
+
+	ret = cuMemcpyDtoH(host, va, size);
+	if (ret) {
+		die_cu("cuMemcpyDtoH", ret);
+	}
+
+	printf("first words:");
+	for (i = 0; i < 4 && i < words; i++)
+		printf(" [%zu]=0x%llx", i, host[i]);
+	printf("\n");
+
+	for (i = 0; i < words; i++) {
+		unsigned long long expect = GPU_TEST_MAGIC ^ (unsigned long long)i;
+
+		if (host[i] != expect) {
+			if (bad < 4)
+				printf("mismatch at word %zu: got 0x%llx expect 0x%llx\n",
+				       i, host[i], expect);
+			bad++;
+		}
+	}
+
+	if (bad == 0)
+		printf("GPU buffer matches the node1 write pattern\n");
+	else
+		printf("GPU buffer mismatch: %zu of %zu words differ\n", bad, words);
+
+	free(host);
 }
 
 int main(int argc, char **argv)
@@ -182,9 +229,23 @@ int main(int argc, char **argv)
 	obmm_gpu_pin(aligned, size, OBMM_GPU_PIN_TEST_PIN);
 	printf("pinned in this process, then export %llu bytes\n",
 	       (unsigned long long)size);
-	printf("press Enter to unpin the GPU buffer and exit\n");
+	printf("after node1 writes the pattern, type d and Enter to read the GPU buffer\n");
+	printf("press Enter alone to unpin the GPU buffer and exit\n");
 	fflush(stdout);
-	getchar();
+
+	for (;;) {
+		char line[16];
+
+		if (!fgets(line, sizeof(line), stdin))
+			break;
+		if (line[0] == 'd' || line[0] == 'D') {
+			verify_gpu_pattern(aligned, size);
+			printf("type d to read again, or press Enter to exit\n");
+			fflush(stdout);
+			continue;
+		}
+		break;
+	}
 
 	obmm_gpu_pin(aligned, size, OBMM_GPU_PIN_TEST_UNPIN);
 	close(obmm_fd);

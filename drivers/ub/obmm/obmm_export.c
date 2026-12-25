@@ -82,17 +82,7 @@ static int setup_ummu(struct obmm_export_region *e_reg)
 	pr_debug("ummu_core_alloc_tdev() returned ummu_dev: tid=%u, name=%s\n", tokenid,
 		 dev_name(e_reg->ummu_dev));
 
-	/* DMA mapping */
-	if (e_reg->from_gpu) {
-		retval = map_export_memory_gpu(e_reg);
-		if (retval) {
-			pr_err("Failed to map GPU memory on UMMU. ret=%pe\n", ERR_PTR(retval));
-			goto out_free_device;
-		}
-		drain_ummu_info(&attr);
-		return 0;
-	}
-
+	/* DMA mapping. GPU export fills e_reg->sgt the same way as pool export. */
 	pr_debug("call dma_map_sgtable(..., dir=DMA_BIDIRECTIONAL, attrs=0)\n");
 	retval = dma_map_sgtable(e_reg->ummu_dev, &e_reg->sgt, DMA_BIDIRECTIONAL, 0);
 	if (retval) {
@@ -102,6 +92,10 @@ static int setup_ummu(struct obmm_export_region *e_reg)
 	pr_debug("dma_map_sgtable returned 0\n");
 
 	e_reg->uba = sg_dma_address(e_reg->sgt.sgl);
+	if (e_reg->from_gpu)
+		pr_info("obmm_export_gpu: mapped sgt pa=0x%llx dma=0x%llx len=0x%lx\n",
+			(unsigned long long)e_reg->gpu_contig_pa,
+			(unsigned long long)e_reg->uba, e_reg->gpu_contig_len);
 	drain_ummu_info(&attr);
 	return 0;
 
@@ -117,12 +111,8 @@ static int teardown_ummu(struct obmm_export_region *e_reg)
 {
 	int ret, rollback_ret;
 
-	if (e_reg->from_gpu) {
-		unmap_export_memory_gpu(e_reg);
-	} else {
-		pr_debug("call external: dma_unmap_sgtable\n");
-		dma_unmap_sgtable(e_reg->ummu_dev, &e_reg->sgt, DMA_BIDIRECTIONAL, 0);
-	}
+	pr_debug("call external: dma_unmap_sgtable\n");
+	dma_unmap_sgtable(e_reg->ummu_dev, &e_reg->sgt, DMA_BIDIRECTIONAL, 0);
 
 	pr_debug("call external: ummu_core_free_tdev()\n");
 	ret = ummu_core_free_tdev(e_reg->ummu_dev);
@@ -134,16 +124,6 @@ static int teardown_ummu(struct obmm_export_region *e_reg)
 	return 0;
 
 err_free_tdev:
-	if (e_reg->from_gpu) {
-		rollback_ret = map_export_memory_gpu(e_reg);
-		if (rollback_ret) {
-			pr_err("Failed to remap GPU memory on UMMU. ret=%pe\n",
-			       ERR_PTR(rollback_ret));
-			return -ENOTRECOVERABLE;
-		}
-		return ret;
-	}
-
 	rollback_ret = dma_map_sgtable(e_reg->ummu_dev, &e_reg->sgt, DMA_BIDIRECTIONAL, 0);
 	if (rollback_ret) {
 		pr_err("Failed to map sgtable on UMMU. ret=%pe\n", ERR_PTR(rollback_ret));

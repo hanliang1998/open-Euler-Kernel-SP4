@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
+#include <linux/mm.h>
 
 #include "obmm_core.h"
 #include "obmm_export.h"
@@ -236,8 +237,43 @@ int obmm_gpu_unpin_test(void)
 	return 0;
 }
 
+static int obmm_gpu_build_sgt(struct obmm_export_region *e_reg)
+{
+	unsigned long pfn = e_reg->gpu_contig_pa >> PAGE_SHIFT;
+	unsigned long nr_pages = e_reg->gpu_contig_len >> PAGE_SHIFT;
+	unsigned long i;
+	int ret;
+
+	if (!IS_ALIGNED(e_reg->gpu_contig_pa, PAGE_SIZE) ||
+	    !IS_ALIGNED(e_reg->gpu_contig_len, PAGE_SIZE) ||
+	    e_reg->gpu_contig_len == 0)
+		return -EINVAL;
+
+	for (i = 0; i < nr_pages; i++) {
+		if (!pfn_valid(pfn + i)) {
+			pr_err("obmm_export_gpu: GPU pfn 0x%lx is not valid, cannot build sgt\n",
+			       pfn + i);
+			return -EOPNOTSUPP;
+		}
+	}
+
+	ret = sg_alloc_table(&e_reg->sgt, 1, GFP_KERNEL);
+	if (ret) {
+		pr_err("obmm_export_gpu: alloc sgt failed ret=%pe\n", ERR_PTR(ret));
+		return ret;
+	}
+
+	sg_set_page(e_reg->sgt.sgl, pfn_to_page(pfn), e_reg->gpu_contig_len, 0);
+	pr_info("obmm_export_gpu: sgt ready pa=0x%llx len=0x%lx nents=%u\n",
+		(unsigned long long)e_reg->gpu_contig_pa, e_reg->gpu_contig_len,
+		e_reg->sgt.nents);
+	return 0;
+}
+
 int alloc_export_memory_gpu(struct obmm_export_region *e_reg)
 {
+	int ret;
+
 	mutex_lock(&obmm_gpu_pin_lock);
 	if (!obmm_gpu_pinned || !obmm_gpu_pin_table) {
 		mutex_unlock(&obmm_gpu_pin_lock);
@@ -260,46 +296,23 @@ int alloc_export_memory_gpu(struct obmm_export_region *e_reg)
 		obmm_gpu_pin_va, (unsigned long long)obmm_gpu_pin_pa,
 		obmm_gpu_pin_len, obmm_gpu_pin_pid);
 	mutex_unlock(&obmm_gpu_pin_lock);
-	return 0;
-}
 
-int map_export_memory_gpu(struct obmm_export_region *e_reg)
-{
-	dma_addr_t dma;
-
-	if (!e_reg->from_gpu || !e_reg->ummu_dev)
-		return -EINVAL;
-
-	dma = dma_map_resource(e_reg->ummu_dev, e_reg->gpu_contig_pa, e_reg->gpu_contig_len,
-			       DMA_BIDIRECTIONAL, 0);
-	if (dma_mapping_error(e_reg->ummu_dev, dma)) {
-		pr_err("obmm_export_gpu: dma_map_resource failed pa=0x%llx len=0x%lx\n",
-		       (unsigned long long)e_reg->gpu_contig_pa, e_reg->gpu_contig_len);
-		return -EIO;
+	ret = obmm_gpu_build_sgt(e_reg);
+	if (ret) {
+		e_reg->from_gpu = false;
+		e_reg->gpu_page_table = NULL;
+		return ret;
 	}
-
-	e_reg->gpu_dma = dma;
-	e_reg->uba = dma;
-	pr_info("obmm_export_gpu: mapped pa=0x%llx dma=0x%llx len=0x%lx\n",
-		(unsigned long long)e_reg->gpu_contig_pa, (unsigned long long)dma,
-		e_reg->gpu_contig_len);
 	return 0;
-}
-
-void unmap_export_memory_gpu(struct obmm_export_region *e_reg)
-{
-	if (!e_reg->from_gpu || !e_reg->ummu_dev || !e_reg->gpu_dma)
-		return;
-
-	dma_unmap_resource(e_reg->ummu_dev, e_reg->gpu_dma, e_reg->gpu_contig_len,
-			   DMA_BIDIRECTIONAL, 0);
-	e_reg->gpu_dma = 0;
 }
 
 void free_export_memory_gpu(struct obmm_export_region *e_reg)
 {
 	if (!e_reg->from_gpu)
 		return;
+
+	if (e_reg->sgt.sgl)
+		sg_free_table(&e_reg->sgt);
 
 	/* The allocating process owns the persistent pin. */
 	e_reg->gpu_page_table = NULL;

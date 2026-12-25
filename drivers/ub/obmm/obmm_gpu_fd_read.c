@@ -133,10 +133,21 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (bad == 0)
+	if (bad == 0) {
 		printf("export mapping matches the node1 write pattern\n");
-	else
-		printf("export mapping mismatch: %zu of %zu words differ\n", bad, words);
+	} else {
+		size_t zeros = 0;
+
+		for (i = 0; i < words; i++) {
+			if (buf[i] == 0)
+				zeros++;
+		}
+		if (zeros == words)
+			printf("export mapping is all zeros\n");
+		else
+			printf("export mapping mismatch: %zu of %zu words differ, %zu words are zero\n",
+			       bad, words, zeros);
+	}
 
 	munmap(buf, size);
 	close(fd);

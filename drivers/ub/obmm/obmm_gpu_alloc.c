@@ -8,6 +8,8 @@
  * Run, leave this process alive, then export the printed length.
  * This process pins the buffer itself, because NVIDIA only allows the
  * allocating process to call the persistent P2P API without tokens.
+ * CUDA allocations are not zeroed by the driver, so this program clears
+ * the buffer before pin and can clear it again with the z command.
  */
 
 #include <dlfcn.h>
@@ -46,6 +48,8 @@ static CUresult (*cuCtxSetCurrent)(CUcontext);
 static CUresult (*cuMemAlloc)(CUdeviceptr *, size_t);
 static CUresult (*cuMemFree)(CUdeviceptr);
 static CUresult (*cuMemcpyDtoH)(void *, CUdeviceptr, size_t);
+static CUresult (*cuMemsetD8)(CUdeviceptr, unsigned char, size_t);
+static CUresult (*cuCtxSynchronize)(void);
 static CUresult (*cuPointerSetAttribute)(const void *, int, CUdeviceptr);
 static CUresult (*cuGetErrorName)(CUresult, const char **);
 
@@ -103,8 +107,36 @@ static void load_cuda(void)
 	cuMemAlloc = load_sym("cuMemAlloc_v2");
 	cuMemFree = load_sym("cuMemFree_v2");
 	cuMemcpyDtoH = load_sym("cuMemcpyDtoH_v2");
+	cuMemsetD8 = load_sym("cuMemsetD8_v2");
+	cuCtxSynchronize = load_sym("cuCtxSynchronize");
 	cuPointerSetAttribute = load_sym("cuPointerSetAttribute");
 	cuGetErrorName = load_sym("cuGetErrorName");
+}
+
+static void print_gpu_words(CUdeviceptr va, size_t size, const char *tag)
+{
+	unsigned long long host[4] = { 0 };
+	size_t nbytes = size < sizeof(host) ? size : sizeof(host);
+	CUresult ret;
+
+	ret = cuMemcpyDtoH(host, va, nbytes);
+	if (ret)
+		die_cu("cuMemcpyDtoH", ret);
+
+	printf("%s first words: [0]=0x%llx [1]=0x%llx [2]=0x%llx [3]=0x%llx\n",
+	       tag, host[0], host[1], host[2], host[3]);
+}
+
+static void zero_gpu_buffer(CUdeviceptr va, size_t size)
+{
+	CUresult ret;
+
+	ret = cuMemsetD8(va, 0, size);
+	if (ret)
+		die_cu("cuMemsetD8", ret);
+	ret = cuCtxSynchronize();
+	if (ret)
+		die_cu("cuCtxSynchronize", ret);
 }
 
 static void verify_gpu_pattern(CUdeviceptr va, size_t size)
@@ -218,6 +250,9 @@ int main(int argc, char **argv)
 	printf("gpu_device=%d\n", device_index);
 	printf("obmm_gpu_export_va=0x%llx\n", (unsigned long long)aligned);
 	printf("obmm_gpu_export_len=0x%llx\n", (unsigned long long)size);
+	print_gpu_words(aligned, size, "before zero");
+	zero_gpu_buffer(aligned, size);
+	print_gpu_words(aligned, size, "after zero");
 
 	obmm_fd = open("/dev/obmm", O_RDWR);
 	if (obmm_fd < 0) {
@@ -229,8 +264,7 @@ int main(int argc, char **argv)
 	obmm_gpu_pin(aligned, size, OBMM_GPU_PIN_TEST_PIN);
 	printf("pinned in this process, then export %llu bytes\n",
 	       (unsigned long long)size);
-	printf("after node1 writes the pattern, type d and Enter to read the GPU buffer\n");
-	printf("press Enter alone to unpin the GPU buffer and exit\n");
+	printf("type d to read the GPU buffer, z to zero it, or Enter to exit\n");
 	fflush(stdout);
 
 	for (;;) {
@@ -240,7 +274,14 @@ int main(int argc, char **argv)
 			break;
 		if (line[0] == 'd' || line[0] == 'D') {
 			verify_gpu_pattern(aligned, size);
-			printf("type d to read again, or press Enter to exit\n");
+			printf("type d to read, z to zero, or Enter to exit\n");
+			fflush(stdout);
+			continue;
+		}
+		if (line[0] == 'z' || line[0] == 'Z') {
+			zero_gpu_buffer(aligned, size);
+			print_gpu_words(aligned, size, "after zero");
+			printf("type d to read, z to zero, or Enter to exit\n");
 			fflush(stdout);
 			continue;
 		}

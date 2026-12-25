@@ -218,6 +218,7 @@ struct obmm_export_region {
 	phys_addr_t gpu_contig_pa;
 	size_t gpu_contig_len;
 	dma_addr_t gpu_dma;
+	void *gpu_iova_slot;
 };
 
 struct obmm_datapath {

@@ -82,7 +82,10 @@ static int setup_ummu(struct obmm_export_region *e_reg)
 	pr_debug("ummu_core_alloc_tdev() returned ummu_dev: tid=%u, name=%s\n", tokenid,
 		 dev_name(e_reg->ummu_dev));
 
-	/* DMA mapping */
+	/*
+	 * DMA mapping follows the two UMMU paths:
+	 * GPU physical SG without struct page, or page-backed sg_table.
+	 */
 	if (e_reg->from_gpu) {
 		retval = map_export_memory_gpu(e_reg);
 		if (retval) {
@@ -135,10 +138,17 @@ static int teardown_ummu(struct obmm_export_region *e_reg)
 
 err_free_tdev:
 	if (e_reg->from_gpu) {
+		u64 old_uba = e_reg->uba;
+
 		rollback_ret = map_export_memory_gpu(e_reg);
 		if (rollback_ret) {
 			pr_err("Failed to remap GPU memory on UMMU. ret=%pe\n",
 			       ERR_PTR(rollback_ret));
+			return -ENOTRECOVERABLE;
+		}
+		if (e_reg->uba != old_uba) {
+			pr_err("Tried remapping GPU memory on rollback but UBA changed.\n");
+			unmap_export_memory_gpu(e_reg);
 			return -ENOTRECOVERABLE;
 		}
 		return ret;

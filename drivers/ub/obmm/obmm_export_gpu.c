@@ -15,6 +15,7 @@
 #include <linux/mutex.h>
 #include <linux/sched.h>
 #include <linux/sizes.h>
+#include <linux/bits.h>
 
 #include <linux/ummu_core.h>
 
@@ -36,6 +37,14 @@ unsigned long long obmm_gpu_export_len = 0;
 
 #define OBMM_GPU_PAGE_SHIFT_64K 16
 #define OBMM_GPU_PAGE_SIZE_64K (1UL << OBMM_GPU_PAGE_SHIFT_64K)
+
+/*
+ * UBMEM-MMU ATE start_addr stores physical-address bits [43:21].
+ * A GPU BAR at or above 2^44 is written as a truncated PA, and
+ * iommu_map still returns success.
+ */
+#define OBMM_UBMEM_PA_MASK GENMASK_ULL(43, 21)
+#define OBMM_UBMEM_PA_LIMIT (1ULL << 44)
 
 /* Layout matches NVIDIA's nvidia_p2p_page_table, version 0x00020000. */
 struct obmm_nv_p2p_page {
@@ -349,6 +358,13 @@ static int obmm_gpu_map_phys_sg(struct obmm_export_region *e_reg, unsigned long 
 		pr_err("obmm_export_gpu: GPU map is not 2MB aligned iova=0x%lx pa=0x%llx len=0x%zx\n",
 		       iova, (unsigned long long)pa, len);
 		return -EINVAL;
+	}
+
+	if (pa >= OBMM_UBMEM_PA_LIMIT || len > OBMM_UBMEM_PA_LIMIT - pa) {
+		pr_err("obmm_export_gpu: GPU PA 0x%llx len=0x%zx is outside the UBMEM-MMU ATE range below 2^44; truncated PA would be 0x%llx\n",
+		       (unsigned long long)pa, len,
+		       (unsigned long long)(pa & OBMM_UBMEM_PA_MASK));
+		return -ERANGE;
 	}
 
 	domain = iommu_get_domain_for_dev(e_reg->ummu_dev);

@@ -12,7 +12,6 @@
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -191,7 +190,6 @@ int main(int argc, char **argv)
 {
 	int mem_id;
 	int fd;
-	int cacheable = 0;
 	size_t region_size = 0;
 	size_t bytes = 4UL * 1024UL * 1024UL;
 	size_t words;
@@ -226,19 +224,19 @@ int main(int argc, char **argv)
 	}
 	words = bytes / sizeof(unsigned long long);
 
+	/*
+	 * CUDA host registration needs a cacheable host mapping.
+	 * O_SYNC produces a non-cacheable mapping, and cuMemHostRegister
+	 * then fails with CUDA_ERROR_INVALID_VALUE.
+	 */
 	snprintf(path, sizeof(path), "/dev/obmm_shmdev%d", mem_id);
-	fd = open(path, O_RDWR | O_SYNC);
-	if (fd < 0 && errno == EPERM) {
-		printf("%s rejected O_SYNC, falling back to cacheable mapping\n", path);
-		fd = open(path, O_RDWR);
-		cacheable = 1;
-	}
+	fd = open(path, O_RDWR);
 	if (fd < 0) {
 		perror(path);
 		return 1;
 	}
 
-	if (cacheable) {
+	{
 		struct obmm_cmd_update_range range;
 
 		host = mmap(NULL, region_size, PROT_NONE, MAP_SHARED, fd, 0);
@@ -255,13 +253,6 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		printf("mapped %s size=0x%zx cacheable\n", path, region_size);
-	} else {
-		host = mmap(NULL, region_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-		if (host == MAP_FAILED) {
-			perror("mmap");
-			return 1;
-		}
-		printf("mapped %s size=0x%zx with O_SYNC\n", path, region_size);
 	}
 
 	for (size_t i = 0; i < words; i++)

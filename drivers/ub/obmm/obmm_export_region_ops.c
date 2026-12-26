@@ -48,6 +48,18 @@ static void walk_export_memory(const struct obmm_export_region *e_reg, unsigned 
 	if (length == 0)
 		return;
 
+	if (e_reg->from_gpu) {
+		phys_addr_t start = e_reg->gpu_contig_pa + offset;
+
+		if (offset + length > e_reg->gpu_contig_len) {
+			pr_warn("%s: GPU range overflow: offset=%#lx length=%#lx\n",
+				__func__, offset, length);
+			return;
+		}
+		fn(start, start + length - 1, offset, arg);
+		return;
+	}
+
 	for_each_sgtable_sg(&e_reg->sgt, sg, i) {
 		phys_addr_t start, size;
 
@@ -106,6 +118,11 @@ int flush_export_region(struct obmm_export_region *e_reg, unsigned long offset,
 			unsigned long length, unsigned long cache_ops)
 {
 	struct flush_cache_info info = { 0 };
+
+	if (e_reg->from_gpu) {
+		pr_info("obmm_export_gpu: skip CPU cache flush for GPU memory\n");
+		return 0;
+	}
 
 	info.cache_ops = cache_ops;
 	walk_export_memory(e_reg, offset, length, flush_cache_call, &info);

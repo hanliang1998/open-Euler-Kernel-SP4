@@ -210,6 +210,15 @@ struct obmm_export_region {
 	void *vendor_info;
 	int affinity;
 	u8 deid[16];
+
+	/* Test-only GPU export. Set when obmm_export_use_gpu is 1. */
+	bool from_gpu;
+	u64 gpu_va;
+	void *gpu_page_table;
+	phys_addr_t gpu_contig_pa;
+	size_t gpu_contig_len;
+	dma_addr_t gpu_dma;
+	void *gpu_iova_slot;
 };
 
 struct obmm_datapath {

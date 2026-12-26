@@ -82,7 +82,20 @@ static int setup_ummu(struct obmm_export_region *e_reg)
 	pr_debug("ummu_core_alloc_tdev() returned ummu_dev: tid=%u, name=%s\n", tokenid,
 		 dev_name(e_reg->ummu_dev));
 
-	/* DMA mapping */
+	/*
+	 * Host memory uses a page-backed sg_table.
+	 * GPU memory uses a physical scatterlist and MMIO mapping.
+	 */
+	if (e_reg->from_gpu) {
+		retval = map_export_memory_gpu(e_reg);
+		if (retval) {
+			pr_err("Failed to map GPU memory on UMMU. ret=%pe\n", ERR_PTR(retval));
+			goto out_free_device;
+		}
+		drain_ummu_info(&attr);
+		return 0;
+	}
+
 	pr_debug("call dma_map_sgtable(..., dir=DMA_BIDIRECTIONAL, attrs=0)\n");
 	retval = dma_map_sgtable(e_reg->ummu_dev, &e_reg->sgt, DMA_BIDIRECTIONAL, 0);
 	if (retval) {
@@ -107,8 +120,12 @@ static int teardown_ummu(struct obmm_export_region *e_reg)
 {
 	int ret, rollback_ret;
 
-	pr_debug("call external: dma_unmap_sgtable\n");
-	dma_unmap_sgtable(e_reg->ummu_dev, &e_reg->sgt, DMA_BIDIRECTIONAL, 0);
+	if (e_reg->from_gpu) {
+		unmap_export_memory_gpu(e_reg);
+	} else {
+		pr_debug("call external: dma_unmap_sgtable\n");
+		dma_unmap_sgtable(e_reg->ummu_dev, &e_reg->sgt, DMA_BIDIRECTIONAL, 0);
+	}
 
 	pr_debug("call external: ummu_core_free_tdev()\n");
 	ret = ummu_core_free_tdev(e_reg->ummu_dev);
@@ -120,6 +137,22 @@ static int teardown_ummu(struct obmm_export_region *e_reg)
 	return 0;
 
 err_free_tdev:
+	if (e_reg->from_gpu) {
+		u64 old_uba = e_reg->uba;
+
+		rollback_ret = map_export_memory_gpu(e_reg);
+		if (rollback_ret) {
+			pr_err("Failed to remap GPU memory on UMMU. ret=%pe\n",
+			       ERR_PTR(rollback_ret));
+			return -ENOTRECOVERABLE;
+		}
+		if (e_reg->uba != old_uba) {
+			pr_err("Tried remapping GPU memory on rollback but UBA changed.\n");
+			unmap_export_memory_gpu(e_reg);
+			return -ENOTRECOVERABLE;
+		}
+		return ret;
+	}
 
 	rollback_ret = dma_map_sgtable(e_reg->ummu_dev, &e_reg->sgt, DMA_BIDIRECTIONAL, 0);
 	if (rollback_ret) {
@@ -142,8 +175,9 @@ static int alloc_export_memory(struct obmm_export_region *e_reg)
 {
 	if (region_memory_from_user(&e_reg->region))
 		return alloc_export_memory_pid(e_reg);
-	else
-		return alloc_export_memory_pool(e_reg);
+	if (obmm_export_gpu_enabled())
+		return alloc_export_memory_gpu(e_reg);
+	return alloc_export_memory_pool(e_reg);
 }
 
 static void free_export_memory_pool(struct obmm_export_region *e_reg)
@@ -156,6 +190,8 @@ static void free_export_memory(struct obmm_export_region *e_reg)
 {
 	if (region_memory_from_user(&e_reg->region))
 		free_export_memory_pid(e_reg);
+	else if (e_reg->from_gpu)
+		free_export_memory_gpu(e_reg);
 	else
 		free_export_memory_pool(e_reg);
 }

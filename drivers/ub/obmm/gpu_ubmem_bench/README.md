@@ -76,3 +76,33 @@ node1 保持内存借出。在 node2 上先建立 cacheable NUMA 借用：
 ```shell
 ./gpu_ubmem_bench dump 64
 ```
+
+## 整理结果和画图
+
+先把一次完整输出存成日志，再拆分。同一次拆分里，每种类型都使用同一个编号。下一次再拆，编号加一。
+
+```shell
+./run.sh measure <numa-id> | tee remote.log
+python3 split_result.py remote.log
+```
+
+拆分结果在 `runtest/`：
+
+```text
+runtest/raw/001.log
+runtest/lat_rd/001.log
+runtest/lat_wr/001.log
+runtest/traverse/001.log
+runtest/bw_frd/001.log
+```
+
+按类型查找时，直接打开对应文件夹。例如第二次测试的连续读带宽在 `runtest/bw_frd/002.log`。
+
+画图前需要 matplotlib：
+
+```shell
+python3 -m pip install matplotlib
+python3 plot_result.py 001
+```
+
+图和数据分开存放。编号 `001` 的图在 `runplot/<类型>/001.png`，例如 `runplot/lat_rd/001.png`。`check` 只有核对结果，不画曲线。

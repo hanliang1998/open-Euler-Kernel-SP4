@@ -119,12 +119,11 @@ def load_latency(data_root, run_name, wanted):
         path = data_root / kind / f"{run_name}.log"
         return data_lines(path) if path.exists() else []
 
-    reads = read_latency(rows("lat_rd"))
-    # The unsplit log still has the rows that were deleted from lat_rd.
-    all_reads = read_latency(rows("raw"))
-    for order, points in reads.items():
-        all_reads.setdefault(order, {}).update(points)
-    writes = write_latency(rows("lat_wr"), all_reads)
+    # The unsplit log still has any rows that were deleted from lat_rd.
+    reads = read_latency(rows("raw"))
+    for order, points in read_latency(rows("lat_rd")).items():
+        reads.setdefault(order, {}).update(points)
+    writes = write_latency(rows("lat_wr"), reads)
 
     series = {}
     for name, by_order in (("Read", reads), ("Write", writes)):
@@ -242,8 +241,8 @@ def main():
     parser.add_argument(
         "--order",
         choices=("seq", "random"),
-        default="seq",
-        help="access order to draw in the latency figure, default: seq",
+        default="random",
+        help="access order to draw in the latency figure, default: random",
     )
     args = parser.parse_args()
 

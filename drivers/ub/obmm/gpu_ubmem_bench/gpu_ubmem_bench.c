@@ -34,6 +34,7 @@
 #define MPOL_MF_STRICT 1
 #define CU_MEMHOSTREGISTER_PORTABLE 0x01
 #define CU_MEMHOSTREGISTER_DEVICEMAP 0x02
+#define CU_JIT_OPTIMIZATION_LEVEL 7
 #define CU_DEVICE_ATTRIBUTE_CLOCK_RATE 13
 
 #define REGION_BYTES (64UL * 1024UL * 1024UL)
@@ -43,8 +44,13 @@
 #define BW_PASSES 16U
 #define LAT_STORE_ITERS 100000U
 #define REPS 3
-#define PTX_CAP 16384
-#define ACCESS_CAP 8192
+#define PTX_CAP 32768
+#define ACCESS_CAP 16384
+/* 32 loads of 16B take 128 registers; a GPU thread has at most 255. */
+#define LOAD_BATCH 32U
+#define PTX_OPT_DEFAULT 4U
+/* Higher levels sum early pieces between the loads, which stalls later loads. */
+#define PTX_OPT_IN_ORDER 1U
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -267,7 +273,7 @@ static CUresult (*cuMemAlloc)(CUdeviceptr *, size_t);
 static CUresult (*cuMemFree)(CUdeviceptr);
 static CUresult (*cuMemcpyDtoH)(void *, CUdeviceptr, size_t);
 static CUresult (*cuMemsetD8)(CUdeviceptr, unsigned char, size_t);
-static CUresult (*cuModuleLoadData)(CUmodule *, const void *);
+static CUresult (*cuModuleLoadDataEx)(CUmodule *, const void *, unsigned int, int *, void **);
 static CUresult (*cuModuleUnload)(CUmodule);
 static CUresult (*cuModuleGetFunction)(CUfunction *, CUmodule, const char *);
 static CUresult (*cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsigned int,
@@ -329,7 +335,7 @@ static void cuda_begin(void *host)
 	cuMemFree = load_sym("cuMemFree_v2");
 	cuMemcpyDtoH = load_sym("cuMemcpyDtoH_v2");
 	cuMemsetD8 = load_sym("cuMemsetD8_v2");
-	cuModuleLoadData = load_sym("cuModuleLoadData");
+	cuModuleLoadDataEx = load_sym("cuModuleLoadDataEx");
 	cuModuleUnload = load_sym("cuModuleUnload");
 	cuModuleGetFunction = load_sym("cuModuleGetFunction");
 	cuLaunchKernel = load_sym("cuLaunchKernel");
@@ -377,15 +383,18 @@ static void maybe_dump_ptx(const char *ptx)
 		fprintf(stderr, "%s\n", ptx);
 }
 
-static CUmodule load_ptx(const char *ptx)
+/* opt_level is the driver's PTX optimization level, 0 to 4. */
+static CUmodule load_ptx(const char *ptx, unsigned int opt_level)
 {
+	int options[] = { CU_JIT_OPTIMIZATION_LEVEL };
+	void *values[] = { (void *)(uintptr_t)opt_level };
 	CUmodule module;
 	CUresult ret;
 
 	maybe_dump_ptx(ptx);
-	ret = cuModuleLoadData(&module, ptx);
+	ret = cuModuleLoadDataEx(&module, ptx, 1, options, values);
 	if (ret)
-		die_cu("cuModuleLoadData", ret);
+		die_cu("cuModuleLoadDataEx", ret);
 	return module;
 }
 
@@ -408,80 +417,76 @@ static void append_ptx(char *dst, size_t dst_size, const char *text)
 }
 
 /*
- * One logical access of grain bytes at addr_reg.
- * Loads leave the first 8 bytes, or the 4-byte value zero-extended, in %rd6.
- * Every loaded word is added into %rd4 so later pieces cannot be dropped.
- * Stores use %rd8/%rd9 for 8B and 16B pieces and %r8 for a 4B piece.
+ * Load grain bytes at %rd5 and leave the sum of all loaded words in %rd6.
+ *
+ * Loads are issued back to back and summed afterwards, so the pieces of one
+ * grain are in flight together. They are not volatile: volatile turns them into
+ * STRONG.SYS loads, which A100 completes one 32B sector at a time.
  */
-static void emit_loaded_piece(char *dst, size_t dst_size, int first, int wide)
+static void emit_load(char *dst, size_t dst_size, unsigned int grain)
 {
-	if (first) {
-		append_ptx(dst, dst_size, " mov.u64 %rd0, %rd6;\n");
-		if (wide)
-			append_ptx(dst, dst_size, " add.u64 %rd4, %rd4, %rd7;\n");
-	} else {
-		append_ptx(dst, dst_size, " add.u64 %rd4, %rd4, %rd6;\n");
-		if (wide)
-			append_ptx(dst, dst_size, " add.u64 %rd4, %rd4, %rd7;\n");
+	unsigned int off = 0;
+	char line[128];
+
+	append_ptx(dst, dst_size, " mov.u64 %rd6, 0;\n");
+	while (off < grain) {
+		unsigned int words = 0;
+		unsigned int i;
+
+		for (i = 0; i < LOAD_BATCH && off + 16U <= grain; i++, off += 16U, words += 2U) {
+			snprintf(line, sizeof(line),
+				 " ld.global.v2.u64 {%%v%u, %%v%u}, [%%rd5+%u];\n",
+				 words, words + 1U, off);
+			append_ptx(dst, dst_size, line);
+		}
+		if (i < LOAD_BATCH && off + 8U <= grain) {
+			snprintf(line, sizeof(line), " ld.global.u64 %%v%u, [%%rd5+%u];\n",
+				 words++, off);
+			append_ptx(dst, dst_size, line);
+			off += 8U;
+			i++;
+		}
+		if (i < LOAD_BATCH && off + 4U <= grain) {
+			snprintf(line, sizeof(line),
+				 " ld.global.u32 %%r6, [%%rd5+%u];\n"
+				 " cvt.u64.u32 %%v%u, %%r6;\n", off, words++);
+			append_ptx(dst, dst_size, line);
+			off += 4U;
+		}
+		for (i = 0; i < words; i++) {
+			snprintf(line, sizeof(line), " add.u64 %%rd6, %%rd6, %%v%u;\n", i);
+			append_ptx(dst, dst_size, line);
+		}
 	}
 }
 
-static void emit_access(char *dst, size_t dst_size, unsigned int grain, int write,
-			const char *addr_reg)
+/*
+ * Store grain bytes at %rd5. The stored values are derived from the sum in
+ * %rd6, so no store can be issued before the whole load has returned.
+ */
+static void emit_store(char *dst, size_t dst_size, unsigned int grain)
 {
 	unsigned int off = 0;
-	int first = 1;
-	char line[192];
-	const char *ld = "ld.volatile.global";
-	const char *st = "st.volatile.global";
+	char line[128];
 
-	while (off + 16U <= grain) {
-		if (write) {
-			snprintf(line, sizeof(line),
-				 " %s.v2.u64 [%s+%u], {%%rd8, %%rd9};\n",
-				 st, addr_reg, off);
-			append_ptx(dst, dst_size, line);
-		} else {
-			snprintf(line, sizeof(line),
-				 " %s.v2.u64 {%%rd6, %%rd7}, [%s+%u];\n",
-				 ld, addr_reg, off);
-			append_ptx(dst, dst_size, line);
-			emit_loaded_piece(dst, dst_size, first, 1);
-			first = 0;
-		}
-		off += 16U;
+	append_ptx(dst, dst_size,
+		   " add.u64 %rd8, %rd6, 0x53544f5245000000;\n"
+		   " add.u64 %rd9, %rd6, 0x53544f5245000001;\n"
+		   " cvt.u32.u64 %r8, %rd8;\n");
+	for (; off + 16U <= grain; off += 16U) {
+		snprintf(line, sizeof(line),
+			 " st.global.v2.u64 [%%rd5+%u], {%%rd8, %%rd9};\n", off);
+		append_ptx(dst, dst_size, line);
 	}
 	if (off + 8U <= grain) {
-		if (write) {
-			snprintf(line, sizeof(line), " %s.u64 [%s+%u], %%rd8;\n",
-				 st, addr_reg, off);
-			append_ptx(dst, dst_size, line);
-		} else {
-			snprintf(line, sizeof(line), " %s.u64 %%rd6, [%s+%u];\n",
-				 ld, addr_reg, off);
-			append_ptx(dst, dst_size, line);
-			emit_loaded_piece(dst, dst_size, first, 0);
-			first = 0;
-		}
+		snprintf(line, sizeof(line), " st.global.u64 [%%rd5+%u], %%rd8;\n", off);
+		append_ptx(dst, dst_size, line);
 		off += 8U;
 	}
 	if (off + 4U <= grain) {
-		if (write) {
-			snprintf(line, sizeof(line), " %s.u32 [%s+%u], %%r8;\n",
-				 st, addr_reg, off);
-			append_ptx(dst, dst_size, line);
-		} else {
-			snprintf(line, sizeof(line),
-				 " %s.u32 %%r6, [%s+%u];\n"
-				 " cvt.u64.u32 %%rd6, %%r6;\n",
-				 ld, addr_reg, off);
-			append_ptx(dst, dst_size, line);
-			emit_loaded_piece(dst, dst_size, first, 0);
-			first = 0;
-		}
+		snprintf(line, sizeof(line), " st.global.u32 [%%rd5+%u], %%r8;\n", off);
+		append_ptx(dst, dst_size, line);
 	}
-	if (!write && !first)
-		append_ptx(dst, dst_size, " mov.u64 %rd6, %rd0;\n");
 }
 
 static void finish_snprintf(int n, size_t cap)
@@ -496,12 +501,12 @@ static void build_lat_rd_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 	int n;
 
 	access[0] = '\0';
-	emit_access(access, sizeof(access), grain, 0, "%rd5");
+	emit_load(access, sizeof(access), grain);
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry lat_rd(.param .u64 base, .param .u32 stride,"
 		     " .param .u32 steps, .param .u64 cycles, .param .u64 sink)\n{\n"
-		     " .reg .u64 %%rd<12>;\n .reg .u32 %%r<8>;\n .reg .pred %%p;\n"
+		     " .reg .u64 %%rd<12>;\n .reg .u64 %%v<64>;\n .reg .u32 %%r<8>;\n .reg .pred %%p;\n"
 		     " ld.param.u64 %%rd1, [base];\n"
 		     " ld.param.u32 %%r1, [stride];\n"
 		     " ld.param.u32 %%r2, [steps];\n"
@@ -514,7 +519,8 @@ static void build_lat_rd_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 		     " mul.wide.u32 %%rd5, %%r3, %%r1;\n"
 		     " add.u64 %%rd5, %%rd1, %%rd5;\n"
 		     "%s"
-		     "%s"
+		     /* Only the index is non-zero, so the sum of the grain is the index. */
+		     " cvt.u32.u64 %%r3, %%rd6;\n"
 		     " add.u64 %%rd4, %%rd4, %%rd6;\n"
 		     " sub.u32 %%r2, %%r2, 1;\n"
 		     " setp.ne.u32 %%p, %%r2, 0;\n"
@@ -524,8 +530,7 @@ static void build_lat_rd_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 		     " st.global.u64 [%%rd2], %%rd11;\n"
 		     " st.global.u64 [%%rd3], %%rd4;\n"
 		     " ret;\n}\n",
-		     access,
-		     grain == 4U ? " mov.u32 %r3, %r6;\n" : " cvt.u32.u64 %r3, %rd6;\n");
+		     access);
 	finish_snprintf(n, ptx_size);
 }
 
@@ -543,13 +548,13 @@ static void build_lat_wr_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 
 	load_access[0] = '\0';
 	store_access[0] = '\0';
-	emit_access(load_access, sizeof(load_access), lat_wr_chase_grain(grain), 0, "%rd5");
-	emit_access(store_access, sizeof(store_access), grain, 1, "%rd5");
+	emit_load(load_access, sizeof(load_access), lat_wr_chase_grain(grain));
+	emit_store(store_access, sizeof(store_access), grain);
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry lat_wr(.param .u64 base, .param .u32 stride,"
 		     " .param .u32 steps, .param .u64 cycles, .param .u64 sink)\n{\n"
-		     " .reg .u64 %%rd<12>;\n .reg .u32 %%r<9>;\n .reg .pred %%p;\n"
+		     " .reg .u64 %%rd<12>;\n .reg .u64 %%v<64>;\n .reg .u32 %%r<9>;\n .reg .pred %%p;\n"
 		     " ld.param.u64 %%rd1, [base];\n"
 		     " ld.param.u32 %%r1, [stride];\n"
 		     " ld.param.u32 %%r2, [steps];\n"
@@ -557,9 +562,6 @@ static void build_lat_wr_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 		     " ld.param.u64 %%rd3, [sink];\n"
 		     " mov.u32 %%r3, 0;\n"
 		     " mov.u64 %%rd4, 0;\n"
-		     " mov.u64 %%rd8, 0x53544f5245000000;\n"
-		     " mov.u64 %%rd9, 0x53544f5245000001;\n"
-		     " mov.u32 %%r8, 0x53544f52;\n"
 		     " mov.u64 %%rd10, %%clock64;\n"
 		     "loop:\n"
 		     " mul.wide.u32 %%rd5, %%r3, %%r1;\n"
@@ -587,12 +589,12 @@ static void build_traverse_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 	int n;
 
 	access[0] = '\0';
-	emit_access(access, sizeof(access), grain, 0, "%rd5");
+	emit_load(access, sizeof(access), grain);
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry traverse(.param .u64 base, .param .u32 stride,"
 		     " .param .u32 steps, .param .u64 cycles, .param .u64 sink)\n{\n"
-		     " .reg .u64 %%rd<12>;\n .reg .u32 %%r<8>;\n .reg .pred %%p;\n"
+		     " .reg .u64 %%rd<12>;\n .reg .u64 %%v<64>;\n .reg .u32 %%r<8>;\n .reg .pred %%p;\n"
 		     " ld.param.u64 %%rd1, [base];\n"
 		     " ld.param.u32 %%r1, [stride];\n"
 		     " ld.param.u32 %%r2, [steps];\n"
@@ -607,6 +609,9 @@ static void build_traverse_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 		     "%s"
 		     " add.u64 %%rd4, %%rd4, %%rd6;\n"
 		     " add.u32 %%r3, %%r3, 1;\n"
+		     /* The region is all zero. This makes the next access wait for the data. */
+		     " cvt.u32.u64 %%r6, %%rd6;\n"
+		     " add.u32 %%r3, %%r3, %%r6;\n"
 		     " sub.u32 %%r2, %%r2, 1;\n"
 		     " setp.ne.u32 %%p, %%r2, 0;\n"
 		     " @%%p bra loop;\n"
@@ -743,7 +748,7 @@ static unsigned long long run_cycle_kernel(const char *ptx, const char *entry,
 					   unsigned int stride, unsigned int steps,
 					   unsigned long long *sink_out)
 {
-	CUmodule module = load_ptx(ptx);
+	CUmodule module = load_ptx(ptx, PTX_OPT_IN_ORDER);
 	CUfunction fn;
 	CUdeviceptr cycles_dev = 0;
 	CUdeviceptr sink_dev = 0;
@@ -799,7 +804,7 @@ static int run_check(void)
 
 	fill_pattern(g_host, magic);
 	build_check_ptx(ptx, sizeof(ptx), 0);
-	module = load_ptx(ptx);
+	module = load_ptx(ptx, PTX_OPT_DEFAULT);
 	ret = cuModuleGetFunction(&fn, module, "check");
 	if (ret)
 		die_cu("check", ret);
@@ -827,7 +832,7 @@ static int run_check(void)
 
 	magic = 0x4750555752495445ULL;
 	build_check_ptx(ptx, sizeof(ptx), 1);
-	module = load_ptx(ptx);
+	module = load_ptx(ptx, PTX_OPT_DEFAULT);
 	ret = cuModuleGetFunction(&fn, module, "check");
 	if (ret)
 		die_cu("check write", ret);
@@ -920,7 +925,8 @@ static void run_traverse(unsigned int grain)
 	double ns[REPS];
 	unsigned long long sink = 0;
 
-	fill_pattern(g_host, 0x5452415645525345ULL);
+	memset(g_host, 0, REGION_BYTES);
+	cache_invalidate(g_host, REGION_BYTES);
 	build_traverse_ptx(ptx, sizeof(ptx), grain);
 	(void)run_cycle_kernel(ptx, "traverse", stride, steps, &sink);
 	for (rep = 0; rep < REPS; rep++) {
@@ -982,7 +988,7 @@ static void run_bw(const char *op)
 		bytes *= 2.0;
 	fill_pattern(g_host, 0x42574d454d55424dULL);
 	build_bw_ptx(ptx, sizeof(ptx), op);
-	module = load_ptx(ptx);
+	module = load_ptx(ptx, PTX_OPT_DEFAULT);
 	ret = cuModuleGetFunction(&fn, module, "bw");
 	if (ret)
 		die_cu("bw", ret);

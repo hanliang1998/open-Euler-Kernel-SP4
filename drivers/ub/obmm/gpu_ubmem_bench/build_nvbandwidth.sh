@@ -5,6 +5,10 @@
 # Usage, after the sources are in /home/netlab/nvbandwidth:
 #   ./build_nvbandwidth.sh
 #
+# The build applies nvbandwidth_host_numa.patch. With it, NVBW_HOST_NUMA=<node>
+# puts the host test buffers on that NUMA node, for example memory borrowed
+# from node1. Without the variable, nvbandwidth tests local memory as before.
+#
 # Optional overrides:
 #   NVBW_DIR=/home/netlab/nvbandwidth
 #   ARGPARSE_DIR=/home/netlab/argparse-3.2
@@ -18,6 +22,8 @@ ARGPARSE_DIR=${ARGPARSE_DIR:-/home/netlab/argparse-3.2}
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda-13.5}
 CUDA_ARCH=${CUDA_ARCH:-80}
 ARGPARSE_URL=https://github.com/p-ranav/argparse/archive/refs/tags/v3.2.tar.gz
+
+PATCH_FILE=$(cd "$(dirname "$0")" && pwd)/nvbandwidth_host_numa.patch
 
 export PATH="$CUDA_HOME/bin:$PATH"
 
@@ -44,6 +50,24 @@ fi
 if [[ ! -f "$ARGPARSE_DIR/include/argparse/argparse.hpp" ]]; then
 	echo "argparse header not found in $ARGPARSE_DIR" >&2
 	exit 1
+fi
+
+if grep -q 'host_numa.h' "$NVBW_DIR/memcpy.cpp"; then
+	echo "host NUMA patch already applied"
+else
+	echo "applying $(basename "$PATCH_FILE")"
+	if command -v patch >/dev/null; then
+		apply=(patch -p1 --forward --batch -i "$PATCH_FILE")
+		check=("${apply[@]}" --dry-run)
+	else
+		apply=(git apply "$PATCH_FILE")
+		check=(git apply --check "$PATCH_FILE")
+	fi
+	# Check first so a mismatch leaves the sources untouched.
+	if ! (cd "$NVBW_DIR" && "${check[@]}" && "${apply[@]}"); then
+		echo "the patch does not match the sources in $NVBW_DIR (made for v1.0.0)" >&2
+		exit 1
+	fi
 fi
 
 probe()
@@ -197,3 +221,6 @@ echo
 echo "run:"
 echo "  $NVBW_DIR/nvbandwidth -t host_device_latency_sm"
 echo "  $NVBW_DIR/nvbandwidth -t host_to_device_memcpy_sm device_to_host_memcpy_sm device_local_copy"
+echo "remote memory on NUMA node 5:"
+echo "  NVBW_HOST_NUMA=5 $NVBW_DIR/nvbandwidth -t host_device_latency_sm"
+echo "  NVBW_HOST_NUMA=5 $NVBW_DIR/nvbandwidth -b 64 -t host_to_device_memcpy_sm device_to_host_memcpy_sm"

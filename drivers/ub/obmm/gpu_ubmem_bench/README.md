@@ -112,3 +112,17 @@ python3 plot_result.py 001
 ```
 
 图和数据分开存放。编号 `001` 的图在 `runplot/<类型>/001.png`，例如 `runplot/lat_rd/001.png`。时延和遍历画曲线，带宽画三根柱子。`check` 只有核对结果，不画图。旧版按粒度测带宽的日志仍可拆分和画图，结果在 `bw_rd`、`bw_frd` 等目录。
+
+## 用 nvbandwidth 交叉验证
+
+`build_nvbandwidth.sh` 编译 NVIDIA 的 nvbandwidth，并打上 `nvbandwidth_host_numa.patch`。环境变量 `NVBW_HOST_NUMA` 指定主机测试缓冲区所在的 NUMA 节点，不设置时和原版一样测本地内存。
+
+```shell
+./build_nvbandwidth.sh
+cd /home/netlab/nvbandwidth
+./nvbandwidth -t host_device_latency_sm                     # 本地
+NVBW_HOST_NUMA=<numa-id> ./nvbandwidth -t host_device_latency_sm   # 远端
+NVBW_HOST_NUMA=<numa-id> ./nvbandwidth -b 64 -t host_to_device_memcpy_sm device_to_host_memcpy_sm
+```
+
+远端测试会打印 `host buffer: 2 MiB on NUMA node <numa-id>`，表示每一页都已确认在该节点上。带宽默认用 512MB 缓冲区，超过默认借用的 128MB，所以要加 `-b 64`。节点空闲内存不够时，程序会报错，不会改用本地内存。

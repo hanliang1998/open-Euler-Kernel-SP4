@@ -1,3 +1,4 @@
 gpu_ubmem_bench
 runtest/
 runplot/
+!nvbandwidth_host_numa.patch

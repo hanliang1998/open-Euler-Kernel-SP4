@@ -9,9 +9,9 @@
  *   traverse  sequential read of the whole region
  *   bw        peak read, write and read-then-write bandwidth
  *
- * An A100 ld/st moves at most 16 bytes. A larger grain is several 16B
- * accesses, plus an 8B or 4B remainder, the same way ublmbench splits a
- * grain above one CPU instruction into several instructions.
+ * An A100 thread moves at most 16 bytes per ld/st. Up to 16B, one thread makes
+ * the access. A larger grain is shared by the threads of one warp, 16B each, so
+ * one instruction covers up to 512B and the GPU merges it into full lines.
  *
  * Build:
  *   make
@@ -44,12 +44,11 @@
 #define BW_PASSES 16U
 #define LAT_STORE_ITERS 100000U
 #define REPS 3
-#define PTX_CAP 32768
-#define ACCESS_CAP 16384
-/* 32 loads of 16B take 128 registers; a GPU thread has at most 255. */
-#define LOAD_BATCH 32U
+#define PTX_CAP 16384
+#define ACCESS_CAP 8192
+#define WARP_THREADS 32U
 #define PTX_OPT_DEFAULT 4U
-/* Higher levels sum early pieces between the loads, which stalls later loads. */
+/* Higher levels may wait for the first load of a grain before issuing the next. */
 #define PTX_OPT_IN_ORDER 1U
 
 typedef int CUresult;
@@ -88,26 +87,33 @@ static unsigned int access_align(unsigned int grain)
 	return 4U;
 }
 
+/* Threads that share one grain, 16B each. */
+static unsigned int grain_threads(unsigned int grain)
+{
+	unsigned int threads = (grain + 15U) / 16U;
+
+	return threads > WARP_THREADS ? WARP_THREADS : threads;
+}
+
+/* Instructions the warp issues per grain. An 8B or 4B remainder needs its own. */
 static unsigned int gpu_ops(unsigned int grain)
 {
-	unsigned int ops = grain / 16U;
+	unsigned int ops = (grain / 16U + WARP_THREADS - 1U) / WARP_THREADS;
 
-	grain %= 16U;
-	if (grain >= 8U) {
+	if (grain & 8U)
 		ops++;
-		grain -= 8U;
-	}
-	if (grain >= 4U)
+	if (grain & 4U)
 		ops++;
 	return ops;
 }
 
-/* Pointer-chase slots stay at least one 64B line apart, and fit the grain. */
+/*
+ * Slots stay at least one 64B line apart. Above 64B they start on a 128B GPU
+ * line, so every grain covers as few lines as possible.
+ */
 static unsigned int lat_stride(unsigned int grain)
 {
-	unsigned int stride = grain < 64U ? 64U : grain;
-
-	return align_up(stride, access_align(grain));
+	return grain <= 64U ? 64U : align_up(grain, 128U);
 }
 
 static unsigned int traverse_stride(unsigned int grain)
@@ -417,76 +423,122 @@ static void append_ptx(char *dst, size_t dst_size, const char *text)
 }
 
 /*
- * Load grain bytes at %rd5 and leave the sum of all loaded words in %rd6.
- *
- * Loads are issued back to back and summed afterwards, so the pieces of one
- * grain are in flight together. They are not volatile: volatile turns them into
- * STRONG.SYS loads, which A100 completes one 32B sector at a time.
+ * One instruction of the warp. The first `count` threads take width bytes each,
+ * or only thread `only` does when it is not negative. %rd7 is the thread's own
+ * address, 16B per thread from the start of the grain.
  */
-static void emit_load(char *dst, size_t dst_size, unsigned int grain)
+static void emit_piece(char *dst, size_t dst_size, const char *text, unsigned int off,
+		       unsigned int threads, unsigned int count, int only)
 {
+	char line[192];
+
+	if (only >= 0 && threads > 1U)
+		snprintf(line, sizeof(line), " setp.eq.u32 %%q, %%r7, %d;\n @%%q", only);
+	else if (only < 0 && count < threads)
+		snprintf(line, sizeof(line), " setp.lt.u32 %%q, %%r7, %u;\n @%%q", count);
+	else
+		line[0] = '\0';
+	append_ptx(dst, dst_size, line);
+	snprintf(line, sizeof(line), text, off);
+	append_ptx(dst, dst_size, line);
+}
+
+/*
+ * Emit all pieces of a grain. Pieces are issued back to back, so they are in
+ * flight together.
+ */
+static void emit_pieces(char *dst, size_t dst_size, unsigned int grain, int write)
+{
+	unsigned int threads = grain_threads(grain);
+	unsigned int full = grain / 16U;
 	unsigned int off = 0;
-	char line[128];
+	unsigned int word = 0;
+	int last = (int)(full % WARP_THREADS);
+	char text[128];
 
-	append_ptx(dst, dst_size, " mov.u64 %rd6, 0;\n");
-	while (off < grain) {
-		unsigned int words = 0;
-		unsigned int i;
+	for (; full > 0U; off += 16U * WARP_THREADS, word += 2U) {
+		unsigned int count = full > WARP_THREADS ? WARP_THREADS : full;
 
-		for (i = 0; i < LOAD_BATCH && off + 16U <= grain; i++, off += 16U, words += 2U) {
-			snprintf(line, sizeof(line),
-				 " ld.global.v2.u64 {%%v%u, %%v%u}, [%%rd5+%u];\n",
-				 words, words + 1U, off);
-			append_ptx(dst, dst_size, line);
-		}
-		if (i < LOAD_BATCH && off + 8U <= grain) {
-			snprintf(line, sizeof(line), " ld.global.u64 %%v%u, [%%rd5+%u];\n",
-				 words++, off);
-			append_ptx(dst, dst_size, line);
-			off += 8U;
-			i++;
-		}
-		if (i < LOAD_BATCH && off + 4U <= grain) {
-			snprintf(line, sizeof(line),
-				 " ld.global.u32 %%r6, [%%rd5+%u];\n"
-				 " cvt.u64.u32 %%v%u, %%r6;\n", off, words++);
-			append_ptx(dst, dst_size, line);
-			off += 4U;
-		}
-		for (i = 0; i < words; i++) {
-			snprintf(line, sizeof(line), " add.u64 %%rd6, %%rd6, %%v%u;\n", i);
-			append_ptx(dst, dst_size, line);
-		}
+		if (write)
+			snprintf(text, sizeof(text),
+				 " st.global.v2.u64 [%%rd7+%%u], {%%rd8, %%rd9};\n");
+		else
+			snprintf(text, sizeof(text),
+				 " ld.global.v2.u64 {%%v%u, %%v%u}, [%%rd7+%%u];\n",
+				 word, word + 1U);
+		emit_piece(dst, dst_size, text, off, threads, count, -1);
+		full -= count;
+	}
+	/* The remainder follows the last 16B piece, in the next thread. */
+	off = grain / 16U / WARP_THREADS * 16U * WARP_THREADS;
+	if (grain & 8U) {
+		if (write)
+			snprintf(text, sizeof(text), " st.global.u64 [%%rd7+%%u], %%rd8;\n");
+		else
+			snprintf(text, sizeof(text), " ld.global.u64 %%v%u, [%%rd7+%%u];\n", word);
+		emit_piece(dst, dst_size, text, off, threads, 1U, last);
+		word++;
+		off += 8U;
+	}
+	if (grain & 4U) {
+		if (write)
+			snprintf(text, sizeof(text), " st.global.u32 [%%rd7+%%u], %%r8;\n");
+		else
+			snprintf(text, sizeof(text), " ld.global.u32 %%r9, [%%rd7+%%u];\n");
+		emit_piece(dst, dst_size, text, off, threads, 1U, last);
 	}
 }
 
 /*
- * Store grain bytes at %rd5. The stored values are derived from the sum in
- * %rd6, so no store can be issued before the whole load has returned.
+ * Load the grain at %rd5 and leave its first word in %r6 of every thread.
+ *
+ * A warp waits for a load until all of its threads have their data, and %r6 is
+ * shared only after each thread summed what it loaded, so nothing that uses %r6
+ * can start before the whole grain has arrived. The loads are not volatile:
+ * volatile makes A100 complete one 32B sector at a time.
+ */
+static void emit_load(char *dst, size_t dst_size, unsigned int grain)
+{
+	unsigned int threads = grain_threads(grain);
+	unsigned int words = 2U * ((grain / 16U + WARP_THREADS - 1U) / WARP_THREADS) +
+			     ((grain & 8U) ? 1U : 0U);
+	char line[128];
+	unsigned int i;
+
+	append_ptx(dst, dst_size, " add.u64 %rd7, %rd5, %rd12;\n mov.u32 %r9, 0;\n");
+	/* A thread that skips a piece adds 0 for it. */
+	for (i = 0; i < words; i++) {
+		snprintf(line, sizeof(line), " mov.u64 %%v%u, 0;\n", i);
+		append_ptx(dst, dst_size, line);
+	}
+	emit_pieces(dst, dst_size, grain, 0);
+	append_ptx(dst, dst_size, " cvt.u64.u32 %rd6, %r9;\n");
+	for (i = 0; i < words; i++) {
+		snprintf(line, sizeof(line), " add.u64 %%rd6, %%rd6, %%v%u;\n", i);
+		append_ptx(dst, dst_size, line);
+	}
+	append_ptx(dst, dst_size,
+		   " add.u64 %rd4, %rd4, %rd6;\n"
+		   " cvt.u32.u64 %r6, %rd6;\n");
+	if (threads > 1U) {
+		snprintf(line, sizeof(line), " shfl.sync.idx.b32 %%r6, %%r6, 0, 31, 0x%x;\n",
+			 threads == WARP_THREADS ? 0xffffffffU : (1U << threads) - 1U);
+		append_ptx(dst, dst_size, line);
+	}
+}
+
+/*
+ * Store the grain at %rd5, after emit_load. The values are derived from %r6, so
+ * no store can be issued before the whole load has returned.
  */
 static void emit_store(char *dst, size_t dst_size, unsigned int grain)
 {
-	unsigned int off = 0;
-	char line[128];
-
 	append_ptx(dst, dst_size,
-		   " add.u64 %rd8, %rd6, 0x53544f5245000000;\n"
-		   " add.u64 %rd9, %rd6, 0x53544f5245000001;\n"
+		   " cvt.u64.u32 %rd8, %r6;\n"
+		   " add.u64 %rd9, %rd8, 0x53544f5245000001;\n"
+		   " add.u64 %rd8, %rd8, 0x53544f5245000000;\n"
 		   " cvt.u32.u64 %r8, %rd8;\n");
-	for (; off + 16U <= grain; off += 16U) {
-		snprintf(line, sizeof(line),
-			 " st.global.v2.u64 [%%rd5+%u], {%%rd8, %%rd9};\n", off);
-		append_ptx(dst, dst_size, line);
-	}
-	if (off + 8U <= grain) {
-		snprintf(line, sizeof(line), " st.global.u64 [%%rd5+%u], %%rd8;\n", off);
-		append_ptx(dst, dst_size, line);
-		off += 8U;
-	}
-	if (off + 4U <= grain) {
-		snprintf(line, sizeof(line), " st.global.u32 [%%rd5+%u], %%r8;\n", off);
-		append_ptx(dst, dst_size, line);
-	}
+	emit_pieces(dst, dst_size, grain, 1);
 }
 
 static void finish_snprintf(int n, size_t cap)
@@ -495,23 +547,33 @@ static void finish_snprintf(int n, size_t cap)
 		die("PTX text was truncated");
 }
 
-static void build_lat_rd_ptx(char *ptx, size_t ptx_size, unsigned int grain)
+/*
+ * A timed loop: load the grain at index %r3, then run `step`, which sets the
+ * next index from %r6. Every thread of the warp runs the same loop.
+ */
+static void build_step_ptx(char *ptx, size_t ptx_size, const char *entry,
+			   unsigned int grain, const char *step)
 {
-	char access[ACCESS_CAP];
+	char load[ACCESS_CAP];
 	int n;
 
-	access[0] = '\0';
-	emit_load(access, sizeof(access), grain);
+	load[0] = '\0';
+	emit_load(load, sizeof(load), grain);
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
-		     ".visible .entry lat_rd(.param .u64 base, .param .u32 stride,"
+		     ".visible .entry %s(.param .u64 base, .param .u32 stride,"
 		     " .param .u32 steps, .param .u64 cycles, .param .u64 sink)\n{\n"
-		     " .reg .u64 %%rd<12>;\n .reg .u64 %%v<64>;\n .reg .u32 %%r<8>;\n .reg .pred %%p;\n"
+		     " .reg .u64 %%rd<14>;\n .reg .u64 %%v<8>;\n .reg .u32 %%r<10>;\n"
+		     " .reg .pred %%p;\n .reg .pred %%q;\n"
 		     " ld.param.u64 %%rd1, [base];\n"
 		     " ld.param.u32 %%r1, [stride];\n"
 		     " ld.param.u32 %%r2, [steps];\n"
 		     " ld.param.u64 %%rd2, [cycles];\n"
 		     " ld.param.u64 %%rd3, [sink];\n"
+		     " mov.u32 %%r7, %%tid.x;\n"
+		     " mul.wide.u32 %%rd12, %%r7, 16;\n"
+		     " mul.wide.u32 %%rd13, %%r7, 8;\n"
+		     " add.u64 %%rd3, %%rd3, %%rd13;\n"
 		     " mov.u32 %%r3, 0;\n"
 		     " mov.u64 %%rd4, 0;\n"
 		     " mov.u64 %%rd10, %%clock64;\n"
@@ -519,19 +581,24 @@ static void build_lat_rd_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 		     " mul.wide.u32 %%rd5, %%r3, %%r1;\n"
 		     " add.u64 %%rd5, %%rd1, %%rd5;\n"
 		     "%s"
-		     /* Only the index is non-zero, so the sum of the grain is the index. */
-		     " cvt.u32.u64 %%r3, %%rd6;\n"
-		     " add.u64 %%rd4, %%rd4, %%rd6;\n"
+		     "%s"
 		     " sub.u32 %%r2, %%r2, 1;\n"
 		     " setp.ne.u32 %%p, %%r2, 0;\n"
 		     " @%%p bra loop;\n"
 		     " mov.u64 %%rd11, %%clock64;\n"
 		     " sub.u64 %%rd11, %%rd11, %%rd10;\n"
-		     " st.global.u64 [%%rd2], %%rd11;\n"
+		     " setp.eq.u32 %%q, %%r7, 0;\n"
+		     " @%%q st.global.u64 [%%rd2], %%rd11;\n"
+		     /* Every thread's sum is observable, so no load can be dropped. */
 		     " st.global.u64 [%%rd3], %%rd4;\n"
 		     " ret;\n}\n",
-		     access);
+		     entry, load, step);
 	finish_snprintf(n, ptx_size);
+}
+
+static void build_lat_rd_ptx(char *ptx, size_t ptx_size, unsigned int grain)
+{
+	build_step_ptx(ptx, ptx_size, "lat_rd", grain, " mov.u32 %r3, %r6;\n");
 }
 
 /* The chase needs an 8B index, because the 4B store would overwrite part of it. */
@@ -542,86 +609,21 @@ static unsigned int lat_wr_chase_grain(unsigned int grain)
 
 static void build_lat_wr_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 {
-	char load_access[ACCESS_CAP];
-	char store_access[ACCESS_CAP];
-	int n;
+	char step[ACCESS_CAP];
 
-	load_access[0] = '\0';
-	store_access[0] = '\0';
-	emit_load(load_access, sizeof(load_access), lat_wr_chase_grain(grain));
-	emit_store(store_access, sizeof(store_access), grain);
-	n = snprintf(ptx, ptx_size,
-		     ".version 8.3\n.target sm_80\n.address_size 64\n"
-		     ".visible .entry lat_wr(.param .u64 base, .param .u32 stride,"
-		     " .param .u32 steps, .param .u64 cycles, .param .u64 sink)\n{\n"
-		     " .reg .u64 %%rd<12>;\n .reg .u64 %%v<64>;\n .reg .u32 %%r<9>;\n .reg .pred %%p;\n"
-		     " ld.param.u64 %%rd1, [base];\n"
-		     " ld.param.u32 %%r1, [stride];\n"
-		     " ld.param.u32 %%r2, [steps];\n"
-		     " ld.param.u64 %%rd2, [cycles];\n"
-		     " ld.param.u64 %%rd3, [sink];\n"
-		     " mov.u32 %%r3, 0;\n"
-		     " mov.u64 %%rd4, 0;\n"
-		     " mov.u64 %%rd10, %%clock64;\n"
-		     "loop:\n"
-		     " mul.wide.u32 %%rd5, %%r3, %%r1;\n"
-		     " add.u64 %%rd5, %%rd1, %%rd5;\n"
-		     "%s"
-		     " cvt.u32.u64 %%r3, %%rd6;\n"
-		     " add.u64 %%rd4, %%rd4, %%rd6;\n"
-		     "%s"
-		     " membar.sys;\n"
-		     " sub.u32 %%r2, %%r2, 1;\n"
-		     " setp.ne.u32 %%p, %%r2, 0;\n"
-		     " @%%p bra loop;\n"
-		     " mov.u64 %%rd11, %%clock64;\n"
-		     " sub.u64 %%rd11, %%rd11, %%rd10;\n"
-		     " st.global.u64 [%%rd2], %%rd11;\n"
-		     " st.global.u64 [%%rd3], %%rd4;\n"
-		     " ret;\n}\n",
-		     load_access, store_access);
-	finish_snprintf(n, ptx_size);
+	step[0] = '\0';
+	append_ptx(step, sizeof(step), " mov.u32 %r3, %r6;\n");
+	emit_store(step, sizeof(step), grain);
+	append_ptx(step, sizeof(step), " membar.sys;\n");
+	build_step_ptx(ptx, ptx_size, "lat_wr", lat_wr_chase_grain(grain), step);
 }
 
+/* The region is all zero. Adding %r6 makes the next access wait for the data. */
 static void build_traverse_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 {
-	char access[ACCESS_CAP];
-	int n;
-
-	access[0] = '\0';
-	emit_load(access, sizeof(access), grain);
-	n = snprintf(ptx, ptx_size,
-		     ".version 8.3\n.target sm_80\n.address_size 64\n"
-		     ".visible .entry traverse(.param .u64 base, .param .u32 stride,"
-		     " .param .u32 steps, .param .u64 cycles, .param .u64 sink)\n{\n"
-		     " .reg .u64 %%rd<12>;\n .reg .u64 %%v<64>;\n .reg .u32 %%r<8>;\n .reg .pred %%p;\n"
-		     " ld.param.u64 %%rd1, [base];\n"
-		     " ld.param.u32 %%r1, [stride];\n"
-		     " ld.param.u32 %%r2, [steps];\n"
-		     " ld.param.u64 %%rd2, [cycles];\n"
-		     " ld.param.u64 %%rd3, [sink];\n"
-		     " mov.u32 %%r3, 0;\n"
-		     " mov.u64 %%rd4, 0;\n"
-		     " mov.u64 %%rd10, %%clock64;\n"
-		     "loop:\n"
-		     " mul.wide.u32 %%rd5, %%r3, %%r1;\n"
-		     " add.u64 %%rd5, %%rd1, %%rd5;\n"
-		     "%s"
-		     " add.u64 %%rd4, %%rd4, %%rd6;\n"
-		     " add.u32 %%r3, %%r3, 1;\n"
-		     /* The region is all zero. This makes the next access wait for the data. */
-		     " cvt.u32.u64 %%r6, %%rd6;\n"
-		     " add.u32 %%r3, %%r3, %%r6;\n"
-		     " sub.u32 %%r2, %%r2, 1;\n"
-		     " setp.ne.u32 %%p, %%r2, 0;\n"
-		     " @%%p bra loop;\n"
-		     " mov.u64 %%rd11, %%clock64;\n"
-		     " sub.u64 %%rd11, %%rd11, %%rd10;\n"
-		     " st.global.u64 [%%rd2], %%rd11;\n"
-		     " st.global.u64 [%%rd3], %%rd4;\n"
-		     " ret;\n}\n",
-		     access);
-	finish_snprintf(n, ptx_size);
+	build_step_ptx(ptx, ptx_size, "traverse", grain,
+		       " add.u32 %r3, %r3, 1;\n"
+		       " add.u32 %r3, %r3, %r6;\n");
 }
 
 /*
@@ -745,8 +747,8 @@ static double median3(double a, double b, double c)
 }
 
 static unsigned long long run_cycle_kernel(const char *ptx, const char *entry,
-					   unsigned int stride, unsigned int steps,
-					   unsigned long long *sink_out)
+					   unsigned int threads, unsigned int stride,
+					   unsigned int steps)
 {
 	CUmodule module = load_ptx(ptx, PTX_OPT_IN_ORDER);
 	CUfunction fn;
@@ -754,7 +756,6 @@ static unsigned long long run_cycle_kernel(const char *ptx, const char *entry,
 	CUdeviceptr sink_dev = 0;
 	CUresult ret;
 	unsigned long long cycles = 0;
-	unsigned long long sink = 0;
 	void *args[5];
 
 	ret = cuModuleGetFunction(&fn, module, entry);
@@ -763,7 +764,7 @@ static unsigned long long run_cycle_kernel(const char *ptx, const char *entry,
 	ret = cuMemAlloc(&cycles_dev, sizeof(cycles));
 	if (ret)
 		die_cu("alloc cycles", ret);
-	ret = cuMemAlloc(&sink_dev, sizeof(sink));
+	ret = cuMemAlloc(&sink_dev, WARP_THREADS * sizeof(unsigned long long));
 	if (ret)
 		die_cu("alloc sink", ret);
 	args[0] = &g_dev;
@@ -771,19 +772,13 @@ static unsigned long long run_cycle_kernel(const char *ptx, const char *entry,
 	args[2] = &steps;
 	args[3] = &cycles_dev;
 	args[4] = &sink_dev;
-	launch(fn, 1, 1, args);
+	launch(fn, 1, threads, args);
 	ret = cuCtxSynchronize();
 	if (ret)
 		die_cu("sync", ret);
 	ret = cuMemcpyDtoH(&cycles, cycles_dev, sizeof(cycles));
 	if (ret)
 		die_cu("copy cycles", ret);
-	if (sink_out) {
-		ret = cuMemcpyDtoH(&sink, sink_dev, sizeof(sink));
-		if (ret)
-			die_cu("copy sink", ret);
-		*sink_out = sink;
-	}
 	cuMemFree(sink_dev);
 	cuMemFree(cycles_dev);
 	cuModuleUnload(module);
@@ -852,22 +847,22 @@ static int run_check(void)
 static void run_lat_rd(unsigned int grain, int random)
 {
 	char ptx[PTX_CAP];
+	unsigned int threads = grain_threads(grain);
 	unsigned int stride = lat_stride(grain);
 	unsigned int steps = (unsigned int)(REGION_BYTES / stride);
 	unsigned int rep;
 	double ns[REPS];
-	unsigned long long sink = 0;
 
 	fill_chase(g_host, grain == 4U ? 4U : 8U, stride, random);
 	build_lat_rd_ptx(ptx, sizeof(ptx), grain);
-	(void)run_cycle_kernel(ptx, "lat_rd", stride, steps, &sink);
+	(void)run_cycle_kernel(ptx, "lat_rd", threads, stride, steps);
 	for (rep = 0; rep < REPS; rep++) {
-		unsigned long long cycles = run_cycle_kernel(ptx, "lat_rd", stride, steps, &sink);
+		unsigned long long cycles = run_cycle_kernel(ptx, "lat_rd", threads, stride, steps);
 
 		ns[rep] = cycles_to_ns(cycles, steps);
 	}
-	printf("lat_rd grain=%u gpu_ops=%u stride=%u order=%s ns=%.2f steps=%u\n",
-	       grain, gpu_ops(grain), stride, random ? "random" : "seq",
+	printf("lat_rd grain=%u threads=%u gpu_ops=%u stride=%u order=%s ns=%.2f steps=%u\n",
+	       grain, threads, gpu_ops(grain), stride, random ? "random" : "seq",
 	       median3(ns[0], ns[1], ns[2]), steps);
 }
 
@@ -875,17 +870,18 @@ static void run_lat_rd(unsigned int grain, int random)
  * Every run starts from a freshly written, flushed chain, so the write run and
  * the read run it is compared with see the same memory state and steps.
  */
-static double lat_wr_run_ns(const char *ptx, const char *entry, unsigned int stride,
-			    unsigned int steps, int random)
+static double lat_wr_run_ns(const char *ptx, const char *entry, unsigned int threads,
+			    unsigned int stride, unsigned int steps, int random)
 {
 	fill_chase(g_host, 8U, stride, random);
-	return cycles_to_ns(run_cycle_kernel(ptx, entry, stride, steps, NULL), steps);
+	return cycles_to_ns(run_cycle_kernel(ptx, entry, threads, stride, steps), steps);
 }
 
 static void run_lat_wr(unsigned int grain, int random)
 {
 	char ptx_wr[PTX_CAP];
 	char ptx_rd[PTX_CAP];
+	unsigned int threads = grain_threads(grain);
 	unsigned int stride = lat_stride(grain);
 	unsigned int steps = LAT_STORE_ITERS;
 	unsigned int slots = (unsigned int)(REGION_BYTES / stride);
@@ -899,16 +895,16 @@ static void run_lat_wr(unsigned int grain, int random)
 	build_lat_wr_ptx(ptx_wr, sizeof(ptx_wr), grain);
 	build_lat_rd_ptx(ptx_rd, sizeof(ptx_rd), lat_wr_chase_grain(grain));
 
-	(void)lat_wr_run_ns(ptx_wr, "lat_wr", stride, steps, random);
-	(void)lat_wr_run_ns(ptx_rd, "lat_rd", stride, steps, random);
+	(void)lat_wr_run_ns(ptx_wr, "lat_wr", threads, stride, steps, random);
+	(void)lat_wr_run_ns(ptx_rd, "lat_rd", threads, stride, steps, random);
 
 	for (rep = 0; rep < REPS; rep++) {
-		raw[rep] = lat_wr_run_ns(ptx_wr, "lat_wr", stride, steps, random);
-		rd[rep] = lat_wr_run_ns(ptx_rd, "lat_rd", stride, steps, random);
+		raw[rep] = lat_wr_run_ns(ptx_wr, "lat_wr", threads, stride, steps, random);
+		rd[rep] = lat_wr_run_ns(ptx_rd, "lat_rd", threads, stride, steps, random);
 		diff[rep] = raw[rep] - rd[rep];
 	}
-	printf("lat_wr grain=%u gpu_ops=%u stride=%u order=%s raw_ns=%.2f rd_ns=%.2f ns=%.2f steps=%u\n",
-	       grain, gpu_ops(grain), stride, random ? "random" : "seq",
+	printf("lat_wr grain=%u threads=%u gpu_ops=%u stride=%u order=%s raw_ns=%.2f rd_ns=%.2f ns=%.2f steps=%u\n",
+	       grain, threads, gpu_ops(grain), stride, random ? "random" : "seq",
 	       median3(raw[0], raw[1], raw[2]),
 	       median3(rd[0], rd[1], rd[2]),
 	       median3(diff[0], diff[1], diff[2]),
@@ -918,25 +914,25 @@ static void run_lat_wr(unsigned int grain, int random)
 static void run_traverse(unsigned int grain)
 {
 	char ptx[PTX_CAP];
+	unsigned int threads = grain_threads(grain);
 	unsigned int stride = traverse_stride(grain);
 	unsigned int steps = (unsigned int)(REGION_BYTES / stride);
 	unsigned int rep;
 	double total_us[REPS];
 	double ns[REPS];
-	unsigned long long sink = 0;
 
 	memset(g_host, 0, REGION_BYTES);
 	cache_invalidate(g_host, REGION_BYTES);
 	build_traverse_ptx(ptx, sizeof(ptx), grain);
-	(void)run_cycle_kernel(ptx, "traverse", stride, steps, &sink);
+	(void)run_cycle_kernel(ptx, "traverse", threads, stride, steps);
 	for (rep = 0; rep < REPS; rep++) {
-		unsigned long long cycles = run_cycle_kernel(ptx, "traverse", stride, steps, &sink);
+		unsigned long long cycles = run_cycle_kernel(ptx, "traverse", threads, stride, steps);
 
 		total_us[rep] = (double)cycles * 1e3 / (double)g_clock_khz;
 		ns[rep] = cycles_to_ns(cycles, steps);
 	}
-	printf("traverse grain=%u gpu_ops=%u stride=%u total_us=%.2f ns_per_access=%.2f steps=%u\n",
-	       grain, gpu_ops(grain), stride,
+	printf("traverse grain=%u threads=%u gpu_ops=%u stride=%u total_us=%.2f ns_per_access=%.2f steps=%u\n",
+	       grain, threads, gpu_ops(grain), stride,
 	       median3(total_us[0], total_us[1], total_us[2]),
 	       median3(ns[0], ns[1], ns[2]), steps);
 }

@@ -28,15 +28,15 @@ OLD_BW_TYPES = (
 )
 
 LAT_RD = re.compile(
-    r"^lat_rd grain=(\d+) gpu_ops=(\d+) stride=(\d+) order=(\w+) "
+    r"^lat_rd grain=(\d+) (?:threads=\d+ )?gpu_ops=(\d+) stride=(\d+) order=(\w+) "
     r"ns=([0-9.]+) steps=(\d+)$"
 )
 LAT_WR = re.compile(
-    r"^lat_wr grain=(\d+) gpu_ops=(\d+) stride=(\d+) order=(\w+) "
+    r"^lat_wr grain=(\d+) (?:threads=\d+ )?gpu_ops=(\d+) stride=(\d+) order=(\w+) "
     r"raw_ns=([0-9.]+) (rd_ns|base_ns)=[0-9.]+ ns=(-?[0-9.]+) steps=(\d+)$"
 )
 TRAVERSE = re.compile(
-    r"^traverse grain=(\d+) gpu_ops=(\d+) stride=(\d+) "
+    r"^traverse grain=(\d+) (?:threads=\d+ )?gpu_ops=(\d+) stride=(\d+) "
     r"total_us=([0-9.]+) ns_per_access=([0-9.]+) steps=(\d+)$"
 )
 BW_MAX = re.compile(r"^bw op=(\w+) max_MBps=([0-9.]+) threads=(\d+)$")

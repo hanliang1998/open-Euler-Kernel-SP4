@@ -126,3 +126,18 @@ NVBW_HOST_NUMA=<numa-id> ./nvbandwidth -b 64 -t host_to_device_memcpy_sm device_
 ```
 
 远端测试会打印 `host buffer: 2 MiB on NUMA node <numa-id>`，表示每一页都已确认在该节点上。带宽默认用 512MB 缓冲区，超过默认借用的 128MB，所以要加 `-b 64`。节点空闲内存不够时，程序会报错，不会改用本地内存。
+
+时延测试默认在 CPU 写完指针链后不清缓存，GPU 读到的数据可能来自 node2 的 CPU 缓存。`nvbandwidth_flush_cache.patch` 增加环境变量 `NVBW_FLUSH_CACHE` 来排除这个影响，只对 `host_device_latency_sm` 生效：
+
+| 取值 | 行为 |
+|---|---|
+| 不设置 | 不清缓存，和原版一样 |
+| `once` | 写完指针链后清一次 |
+| `each` | 写完后清一次，并且每次启动 GPU 计时前再清一次 |
+
+```shell
+NVBW_FLUSH_CACHE=once NVBW_HOST_NUMA=<numa-id> ./nvbandwidth -t host_device_latency_sm
+NVBW_FLUSH_CACHE=each NVBW_HOST_NUMA=<numa-id> ./nvbandwidth -t host_device_latency_sm
+```
+
+需要 `each` 是因为一次采样会在每个 SM 上各启动一次 GPU，每次都从链头读同一段数据。如果前一次读取把数据带回了 CPU 缓存，只清一次就只对第一次有效。清缓存的时间不计入时延。

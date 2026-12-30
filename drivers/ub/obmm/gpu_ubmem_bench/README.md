@@ -12,15 +12,21 @@ ublmbench 的计时访问由 CPU 发出。这里每一次计时访问都由 GPU 
 | `lat_rd` | `lat_mem_rd_ub` | 指针追逐读时延。默认随机顺序，也可 `seq` |
 | `lat_wr` | `lat_mem_wr_ub` | `(追逐 + 写 + membar.sys) - (追逐 + membar.sys)` |
 | `traverse` | `traverse_lat_rd_ub_64B` | 按粒度顺序读完整块 64MB |
-| `bw` | `bw_mem_ub` / `bw_mem_ub_64B` | `rd wr rdwr frd fwr frdwr` |
+| `bw` | `bw_mem_ub` | 带宽上限：`rd` 读、`wr` 写、`rdwr` 读后写，各输出一行 |
 
-粒度：`4 8 16 32 64 128 256 512 1024 264 656`。
+时延和遍历的粒度：`4 8 16 32 64 128 256 512 1024 264 656`。带宽不分粒度。
 
 A100 一条访存指令最多 16B。大于 16B 的粒度会拆成多条 16B 访问，余数再补 8B 或 4B。输出里的 `gpu_ops` 是这一粒度实际发出的指令条数。例如 64B 是 4 条 16B，264B 是 16 条 16B 加 1 条 8B。
 
-稀疏带宽 `rd` / `wr` / `rdwr` 的步长是粒度的 4 倍，和 ublmbench 一样。满带宽 `frd` / `fwr` / `frdwr` 按粒度连续访问。步长会向上对齐到该粒度所用指令的对齐要求，所以 264B 和 656B 的满带宽步长分别是 272B 和 656B。
+带宽测的是 GPU `ld` / `st` 能达到的上限。相邻线程访问相邻的 16B，GPU 可以把它们合并成完整的 128B 缓存行请求。每次计时连续启动 16 遍 kernel，每遍访问整块 64MB。程序依次用 4096 到 131072 个线程各测一组，每组先预热，再取 3 次的中位数，最后输出最高的一组：
 
-带宽按 GPU 实际发出的读写字节计算，`rdwr` 和 `frdwr` 把读和写都算进去。ublmbench 的带宽数字按整块缓冲区大小计算，稀疏访问时两边的数字不能直接对比。4B 写时延的指针追逐仍用 8B 读取下一个下标。时延测试使用 `volatile` 读写，避免编译器删掉 4B、8B 基准轮里的追逐读。写时延在每一步用 `membar.sys` 等待这次访问在系统范围内完成。
+```text
+bw op=rd max_MBps=<带宽> threads=<达到最高带宽时的线程数>
+```
+
+`rdwr` 的每个线程先读 16B，加 1 后写回原地址，带宽把读和写的字节都算进去，单方向是它的一半。
+
+4B 写时延的指针追逐仍用 8B 读取下一个下标。时延测试使用 `volatile` 读写，避免编译器删掉 4B、8B 基准轮里的追逐读。写时延在每一步用 `membar.sys` 等待这次访问在系统范围内完成。
 
 读时延使用 64MB 工作集，大于 A100 的 L2，随机追逐基本落在远端 DRAM。时延和遍历用 GPU `clock64` 计时，带宽用 CUDA event 计时。每项先预热，再取 3 次的中位数。
 
@@ -57,7 +63,7 @@ node1 保持内存借出。在 node2 上先建立 cacheable NUMA 借用：
 ./gpu_ubmem_bench lat_rd <numa-id> 64 seq
 ./gpu_ubmem_bench lat_wr <numa-id> 64
 ./gpu_ubmem_bench traverse <numa-id> 64
-./gpu_ubmem_bench bw <numa-id> frd 64
+./gpu_ubmem_bench bw <numa-id>
 ./gpu_ubmem_bench all <numa-id>
 ```
 
@@ -93,10 +99,10 @@ runtest/raw/001.log
 runtest/lat_rd/001.log
 runtest/lat_wr/001.log
 runtest/traverse/001.log
-runtest/bw_frd/001.log
+runtest/bw/001.log
 ```
 
-按类型查找时，直接打开对应文件夹。例如第二次测试的连续读带宽在 `runtest/bw_frd/002.log`。
+按类型查找时，直接打开对应文件夹。例如第二次测试的带宽在 `runtest/bw/002.log`。
 
 画图前需要 matplotlib：
 
@@ -105,4 +111,4 @@ python3 -m pip install matplotlib
 python3 plot_result.py 001
 ```
 
-图和数据分开存放。编号 `001` 的图在 `runplot/<类型>/001.png`，例如 `runplot/lat_rd/001.png`。`check` 只有核对结果，不画曲线。
+图和数据分开存放。编号 `001` 的图在 `runplot/<类型>/001.png`，例如 `runplot/lat_rd/001.png`。时延和遍历画曲线，带宽画三根柱子。`check` 只有核对结果，不画图。旧版按粒度测带宽的日志仍可拆分和画图，结果在 `bw_rd`、`bw_frd` 等目录。

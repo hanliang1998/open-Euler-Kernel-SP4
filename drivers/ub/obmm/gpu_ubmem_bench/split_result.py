@@ -2,7 +2,9 @@
 """Split one gpu_ubmem_bench log into per-type files.
 
 Each invocation takes the next run number. Every type folder gets that same
-number, so run 002 is runtest/lat_rd/002.log, runtest/bw_fwr/002.log, and so on.
+number, so run 002 is runtest/lat_rd/002.log, runtest/bw/002.log, and so on.
+
+The bw_* types only appear in older logs that measured bandwidth per grain.
 """
 
 import argparse
@@ -16,6 +18,7 @@ TYPE_ORDER = (
     "lat_rd",
     "lat_wr",
     "traverse",
+    "bw",
     "bw_rd",
     "bw_wr",
     "bw_rdwr",
@@ -32,7 +35,8 @@ PATTERNS = (
     ("lat_rd", re.compile(r"^lat_rd grain=")),
     ("lat_wr", re.compile(r"^lat_wr grain=")),
     ("traverse", re.compile(r"^traverse grain=")),
-    ("bw", re.compile(r"^bw op=(rd|wr|rdwr|frd|fwr|frdwr) ")),
+    ("bw", re.compile(r"^bw op=(?:rd|wr|rdwr) max_MBps=")),
+    ("bw_grain", re.compile(r"^bw op=(rd|wr|rdwr|frd|fwr|frdwr) grain=")),
 )
 
 
@@ -44,7 +48,7 @@ def classify(line):
         match = pattern.match(text)
         if not match:
             continue
-        if kind == "bw":
+        if kind == "bw_grain":
             return "bw_" + match.group(1), text
         return kind, text
     return None

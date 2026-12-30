@@ -7,7 +7,7 @@
  *   lat_rd    pointer-chase read latency, random and sequential
  *   lat_wr    write latency = (chase + store + membar) - (chase + membar)
  *   traverse  sequential read of the whole region
- *   bw        rd wr rdwr frd fwr frdwr
+ *   bw        peak read, write and read-then-write bandwidth
  *
  * An A100 ld/st moves at most 16 bytes. A larger grain is several 16B
  * accesses, plus an 8B or 4B remainder, the same way ublmbench splits a
@@ -38,8 +38,9 @@
 
 #define REGION_BYTES (64UL * 1024UL * 1024UL)
 #define CHASE_SEED 0x1234abcdULL
-#define BW_BLOCKS 128
 #define BW_THREADS 256
+#define BW_ACCESS_BYTES 16U
+#define BW_PASSES 16U
 #define LAT_STORE_ITERS 100000U
 #define REPS 3
 #define PTX_CAP 16384
@@ -56,7 +57,9 @@ typedef void *CUevent;
 static const unsigned int k_grains[] = {
 	4, 8, 16, 32, 64, 128, 256, 512, 1024, 264, 656
 };
-static const char *k_bw_ops[] = { "rd", "wr", "rdwr", "frd", "fwr", "frdwr" };
+static const char *k_bw_ops[] = { "rd", "wr", "rdwr" };
+/* Peak bandwidth is the best result over these concurrency levels. */
+static const unsigned int k_bw_blocks[] = { 16, 32, 64, 128, 256, 512 };
 
 static void die(const char *msg)
 {
@@ -101,16 +104,6 @@ static unsigned int lat_stride(unsigned int grain)
 	return align_up(stride, access_align(grain));
 }
 
-/* Sparse bandwidth uses a 4x stride, matching ublmbench rd/wr. */
-static unsigned int bw_stride(unsigned int grain, int full)
-{
-	unsigned int stride = full ? grain : grain * 4U;
-
-	if (stride < grain)
-		stride = grain;
-	return align_up(stride, access_align(grain));
-}
-
 static unsigned int traverse_stride(unsigned int grain)
 {
 	return align_up(grain, access_align(grain));
@@ -122,17 +115,6 @@ static int grain_supported(unsigned int grain)
 
 	for (i = 0; i < sizeof(k_grains) / sizeof(k_grains[0]); i++) {
 		if (k_grains[i] == grain)
-			return 1;
-	}
-	return 0;
-}
-
-static int bw_op_supported(const char *op)
-{
-	unsigned int i;
-
-	for (i = 0; i < sizeof(k_bw_ops) / sizeof(k_bw_ops[0]); i++) {
-		if (strcmp(k_bw_ops[i], op) == 0)
 			return 1;
 	}
 	return 0;
@@ -445,13 +427,13 @@ static void emit_loaded_piece(char *dst, size_t dst_size, int first, int wide)
 }
 
 static void emit_access(char *dst, size_t dst_size, unsigned int grain, int write,
-			const char *addr_reg, int volat)
+			const char *addr_reg)
 {
 	unsigned int off = 0;
 	int first = 1;
 	char line[192];
-	const char *ld = volat ? "ld.volatile.global" : "ld.global.ca";
-	const char *st = volat ? "st.volatile.global" : "st.global";
+	const char *ld = "ld.volatile.global";
+	const char *st = "st.volatile.global";
 
 	while (off + 16U <= grain) {
 		if (write) {
@@ -514,7 +496,7 @@ static void build_lat_rd_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 	int n;
 
 	access[0] = '\0';
-	emit_access(access, sizeof(access), grain, 0, "%rd5", 1);
+	emit_access(access, sizeof(access), grain, 0, "%rd5");
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry lat_rd(.param .u64 base, .param .u32 stride,"
@@ -556,9 +538,9 @@ static void build_lat_wr_ptx(char *ptx, size_t ptx_size, unsigned int grain, int
 
 	load_access[0] = '\0';
 	store_access[0] = '\0';
-	emit_access(load_access, sizeof(load_access), chase_grain, 0, "%rd5", 1);
+	emit_access(load_access, sizeof(load_access), chase_grain, 0, "%rd5");
 	if (with_store)
-		emit_access(store_access, sizeof(store_access), grain, 1, "%rd5", 1);
+		emit_access(store_access, sizeof(store_access), grain, 1, "%rd5");
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry lat_wr(.param .u64 base, .param .u32 stride,"
@@ -601,7 +583,7 @@ static void build_traverse_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 	int n;
 
 	access[0] = '\0';
-	emit_access(access, sizeof(access), grain, 0, "%rd5", 1);
+	emit_access(access, sizeof(access), grain, 0, "%rd5");
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry traverse(.param .u64 base, .param .u32 stride,"
@@ -633,58 +615,59 @@ static void build_traverse_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 	finish_snprintf(n, ptx_size);
 }
 
-static void build_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, const char *op)
+/*
+ * Thread i owns 16B unit i, so the 32 threads of a warp cover 512 contiguous
+ * bytes and every request carries a full 128B line. Giving each thread its own
+ * large block instead would leave 16B per line and measure the request rate.
+ */
+static void build_bw_ptx(char *ptx, size_t ptx_size, const char *op)
 {
-	char load_access[ACCESS_CAP];
-	char store_access[ACCESS_CAP];
-	int do_load = strcmp(op, "wr") != 0 && strcmp(op, "fwr") != 0;
-	int do_store = strcmp(op, "rd") != 0 && strcmp(op, "frd") != 0;
+	const char *body;
 	int n;
 
-	load_access[0] = '\0';
-	store_access[0] = '\0';
-	if (do_load)
-		emit_access(load_access, sizeof(load_access), grain, 0, "%rd5", 0);
-	if (do_store)
-		emit_access(store_access, sizeof(store_access), grain, 1, "%rd5", 0);
+	if (strcmp(op, "rd") == 0)
+		body = " ld.global.ca.v2.u64 {%rd6, %rd7}, [%rd5];\n"
+		       " add.u64 %rd4, %rd4, %rd6;\n"
+		       " add.u64 %rd4, %rd4, %rd7;\n";
+	else if (strcmp(op, "wr") == 0)
+		body = " st.global.v2.u64 [%rd5], {%rd8, %rd9};\n";
+	else
+		body = " ld.global.ca.v2.u64 {%rd6, %rd7}, [%rd5];\n"
+		       " add.u64 %rd6, %rd6, 1;\n"
+		       " add.u64 %rd7, %rd7, 1;\n"
+		       " st.global.v2.u64 [%rd5], {%rd6, %rd7};\n";
+
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
-		     ".visible .entry bw(.param .u64 base, .param .u32 stride,"
-		     " .param .u32 steps, .param .u64 sink)\n{\n"
-		     " .reg .u64 %%rd<12>;\n .reg .u32 %%r<12>;\n .reg .pred %%p;\n"
-		     " .reg .pred %%p1;\n"
+		     ".visible .entry bw(.param .u64 base, .param .u32 units,"
+		     " .param .u64 sink)\n{\n"
+		     " .reg .u64 %%rd<10>;\n .reg .u32 %%r<7>;\n .reg .pred %%p;\n"
 		     " ld.param.u64 %%rd1, [base];\n"
-		     " ld.param.u32 %%r1, [stride];\n"
-		     " ld.param.u32 %%r2, [steps];\n"
+		     " ld.param.u32 %%r1, [units];\n"
 		     " ld.param.u64 %%rd3, [sink];\n"
-		     " mov.u32 %%r4, %%ctaid.x;\n"
-		     " mov.u32 %%r5, %%ntid.x;\n"
-		     " mov.u32 %%r7, %%tid.x;\n"
-		     " mad.lo.u32 %%r3, %%r4, %%r5, %%r7;\n"
-		     " mov.u32 %%r10, %%r3;\n"
-		     " mov.u32 %%r9, %%nctaid.x;\n"
-		     " mul.lo.u32 %%r9, %%r9, %%r5;\n"
+		     " mov.u32 %%r2, %%ctaid.x;\n"
+		     " mov.u32 %%r3, %%ntid.x;\n"
+		     " mov.u32 %%r4, %%tid.x;\n"
+		     " mad.lo.u32 %%r5, %%r2, %%r3, %%r4;\n"
+		     " mov.u32 %%r6, %%nctaid.x;\n"
+		     " mul.lo.u32 %%r6, %%r6, %%r3;\n"
 		     " mov.u64 %%rd4, 0;\n"
 		     " mov.u64 %%rd8, 0x9e3779b97f4a7c15;\n"
 		     " mov.u64 %%rd9, 0x517cc1b727220a95;\n"
-		     " mov.u32 %%r8, 0x12345678;\n"
 		     "loop:\n"
-		     " setp.ge.u32 %%p, %%r3, %%r2;\n"
+		     " setp.ge.u32 %%p, %%r5, %%r1;\n"
 		     " @%%p bra done;\n"
-		     " mul.wide.u32 %%rd5, %%r3, %%r1;\n"
+		     " mul.wide.u32 %%rd5, %%r5, %u;\n"
 		     " add.u64 %%rd5, %%rd1, %%rd5;\n"
 		     "%s"
-		     "%s"
-		     "%s"
-		     " add.u32 %%r3, %%r3, %%r9;\n"
+		     " add.u32 %%r5, %%r5, %%r6;\n"
 		     " bra loop;\n"
 		     "done:\n"
-		     " setp.eq.u32 %%p1, %%r10, 0;\n"
-		     " @%%p1 st.global.u64 [%%rd3], %%rd4;\n"
+		     /* Every thread's sum is observable, so no load can be dropped. */
+		     " setp.eq.u64 %%p, %%rd4, 0x5af3107a4000beef;\n"
+		     " @%%p st.global.u64 [%%rd3], %%rd4;\n"
 		     " ret;\n}\n",
-		     load_access,
-		     do_load ? " add.u64 %rd4, %rd4, %rd6;\n" : "",
-		     store_access);
+		     BW_ACCESS_BYTES, body);
 	finish_snprintf(n, ptx_size);
 }
 
@@ -984,11 +967,38 @@ static void run_traverse(unsigned int grain)
 	       median3(ns[0], ns[1], ns[2]), steps);
 }
 
-static void run_bw(unsigned int grain, const char *op)
+static double time_bw(CUfunction fn, unsigned int blocks, void **args,
+		      CUevent start, CUevent stop)
+{
+	unsigned int pass;
+	float ms = 0.f;
+	CUresult ret;
+
+	ret = cuEventRecord(start, NULL);
+	if (ret)
+		die_cu("record", ret);
+	for (pass = 0; pass < BW_PASSES; pass++)
+		launch(fn, blocks, BW_THREADS, args);
+	ret = cuEventRecord(stop, NULL);
+	if (ret)
+		die_cu("record", ret);
+	ret = cuEventSynchronize(stop);
+	if (ret)
+		die_cu("event sync", ret);
+	ret = cuEventElapsedTime(&ms, start, stop);
+	if (ret)
+		die_cu("elapsed", ret);
+	if (ms <= 0.f)
+		die("bandwidth timer returned zero");
+	return (double)ms;
+}
+
+static void run_bw(const char *op)
 {
 	char ptx[PTX_CAP];
-	unsigned int stride;
-	unsigned int steps;
+	unsigned int units = (unsigned int)(REGION_BYTES / BW_ACCESS_BYTES);
+	unsigned int best_blocks = 0;
+	unsigned int i;
 	unsigned int rep;
 	CUmodule module;
 	CUfunction fn;
@@ -996,18 +1006,14 @@ static void run_bw(unsigned int grain, const char *op)
 	CUevent start;
 	CUevent stop;
 	CUresult ret;
-	void *args[4];
-	float ms = 0.f;
-	double bytes;
-	double mbps[REPS];
-	int full = op[0] == 'f';
+	void *args[3];
+	double bytes = (double)REGION_BYTES * BW_PASSES;
+	double best = 0.0;
 
-	stride = bw_stride(grain, full);
-	steps = (unsigned int)(REGION_BYTES / stride);
-	if (steps == 0U)
-		die("bandwidth stride is larger than the region");
+	if (strcmp(op, "rdwr") == 0)
+		bytes *= 2.0;
 	fill_pattern(g_host, 0x42574d454d55424dULL);
-	build_bw_ptx(ptx, sizeof(ptx), grain, op);
+	build_bw_ptx(ptx, sizeof(ptx), op);
 	module = load_ptx(ptx);
 	ret = cuModuleGetFunction(&fn, module, "bw");
 	if (ret)
@@ -1015,47 +1021,32 @@ static void run_bw(unsigned int grain, const char *op)
 	ret = cuMemAlloc(&sink_dev, sizeof(unsigned long long));
 	if (ret)
 		die_cu("alloc sink", ret);
-	args[0] = &g_dev;
-	args[1] = &stride;
-	args[2] = &steps;
-	args[3] = &sink_dev;
-
-	launch(fn, BW_BLOCKS, BW_THREADS, args);
-	ret = cuCtxSynchronize();
-	if (ret)
-		die_cu("warmup", ret);
-
 	ret = cuEventCreate(&start, 0);
 	if (ret)
 		die_cu("event", ret);
 	ret = cuEventCreate(&stop, 0);
 	if (ret)
 		die_cu("event", ret);
+	args[0] = &g_dev;
+	args[1] = &units;
+	args[2] = &sink_dev;
 
-	bytes = (double)steps * (double)grain;
-	if (strcmp(op, "rdwr") == 0 || strcmp(op, "frdwr") == 0)
-		bytes *= 2.0;
+	for (i = 0; i < sizeof(k_bw_blocks) / sizeof(k_bw_blocks[0]); i++) {
+		double mbps[REPS];
+		double mid;
 
-	for (rep = 0; rep < REPS; rep++) {
-		ret = cuEventRecord(start, NULL);
-		if (ret)
-			die_cu("record", ret);
-		launch(fn, BW_BLOCKS, BW_THREADS, args);
-		ret = cuEventRecord(stop, NULL);
-		if (ret)
-			die_cu("record", ret);
-		ret = cuEventSynchronize(stop);
-		if (ret)
-			die_cu("event sync", ret);
-		ret = cuEventElapsedTime(&ms, start, stop);
-		if (ret)
-			die_cu("elapsed", ret);
-		if (ms <= 0.f)
-			die("bandwidth timer returned zero");
-		mbps[rep] = (bytes / 1e6) / ((double)ms / 1e3);
+		(void)time_bw(fn, k_bw_blocks[i], args, start, stop);
+		for (rep = 0; rep < REPS; rep++)
+			mbps[rep] = bytes / 1e3 /
+				    time_bw(fn, k_bw_blocks[i], args, start, stop);
+		mid = median3(mbps[0], mbps[1], mbps[2]);
+		if (mid > best) {
+			best = mid;
+			best_blocks = k_bw_blocks[i];
+		}
 	}
-	printf("bw op=%s grain=%u gpu_ops=%u stride=%u MBps=%.2f\n",
-	       op, grain, gpu_ops(grain), stride, median3(mbps[0], mbps[1], mbps[2]));
+	printf("bw op=%s max_MBps=%.2f threads=%u\n",
+	       op, best, best_blocks * BW_THREADS);
 
 	cuEventDestroy(start);
 	cuEventDestroy(stop);
@@ -1063,10 +1054,17 @@ static void run_bw(unsigned int grain, const char *op)
 	cuModuleUnload(module);
 }
 
+static void run_bw_all(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < sizeof(k_bw_ops) / sizeof(k_bw_ops[0]); i++)
+		run_bw(k_bw_ops[i]);
+}
+
 static void run_all(void)
 {
 	unsigned int i;
-	unsigned int j;
 
 	if (run_check() != 0)
 		die("correctness check failed");
@@ -1075,9 +1073,8 @@ static void run_all(void)
 		run_lat_rd(k_grains[i], 0);
 		run_lat_wr(k_grains[i], 1);
 		run_traverse(k_grains[i]);
-		for (j = 0; j < sizeof(k_bw_ops) / sizeof(k_bw_ops[0]); j++)
-			run_bw(k_grains[i], k_bw_ops[j]);
 	}
+	run_bw_all();
 }
 
 static void dump_ptx(unsigned int grain)
@@ -1100,7 +1097,7 @@ static void dump_ptx(unsigned int grain)
 	build_traverse_ptx(ptx, sizeof(ptx), grain);
 	fputs(ptx, stdout);
 	for (i = 0; i < sizeof(k_bw_ops) / sizeof(k_bw_ops[0]); i++) {
-		build_bw_ptx(ptx, sizeof(ptx), grain, k_bw_ops[i]);
+		build_bw_ptx(ptx, sizeof(ptx), k_bw_ops[i]);
 		fputs(ptx, stdout);
 	}
 }
@@ -1113,7 +1110,7 @@ static void usage(const char *argv0)
 		"  %s lat_rd <numa-id|local> <grain> [random|seq]\n"
 		"  %s lat_wr <numa-id|local> <grain> [random|seq]\n"
 		"  %s traverse <numa-id|local> <grain>\n"
-		"  %s bw <numa-id|local> <rd|wr|rdwr|frd|fwr|frdwr> <grain>\n"
+		"  %s bw <numa-id|local>\n"
 		"  %s all <numa-id|local>\n"
 		"  %s dump <grain>\n"
 		"grains: 4 8 16 32 64 128 256 512 1024 264 656\n"
@@ -1183,14 +1180,11 @@ int main(int argc, char **argv)
 			run_traverse(grain);
 		}
 	} else if (strcmp(cmd, "bw") == 0) {
-		if (argc < 5) {
+		if (argc != 3) {
 			usage(argv[0]);
 			rc = 1;
 		} else {
-			grain = (unsigned int)atoi(argv[4]);
-			if (!grain_supported(grain) || !bw_op_supported(argv[3]))
-				die("unsupported bandwidth op or grain");
-			run_bw(grain, argv[3]);
+			run_bw_all();
 		}
 	} else {
 		usage(argv[0]);

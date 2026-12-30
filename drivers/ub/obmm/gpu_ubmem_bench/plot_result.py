@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draw one curve per result type for a split run number."""
+"""Draw one figure per result type for a split run number."""
 
 import argparse
 import re
@@ -10,6 +10,11 @@ PLOT_TYPES = (
     "lat_rd",
     "lat_wr",
     "traverse",
+    "bw",
+)
+
+# Per-grain bandwidth, only present in runs split from older logs.
+OLD_BW_TYPES = (
     "bw_rd",
     "bw_wr",
     "bw_rdwr",
@@ -30,6 +35,7 @@ TRAVERSE = re.compile(
     r"^traverse grain=(\d+) gpu_ops=(\d+) stride=(\d+) "
     r"total_us=([0-9.]+) ns_per_access=([0-9.]+) steps=(\d+)$"
 )
+BW_MAX = re.compile(r"^bw op=(\w+) max_MBps=([0-9.]+) threads=(\d+)$")
 BW = re.compile(
     r"^bw op=(\w+) grain=(\d+) gpu_ops=(\d+) stride=(\d+) MBps=([0-9.]+)$"
 )
@@ -87,6 +93,30 @@ def load_series(kind, path):
             grain = int(match.group(2))
             series.setdefault("MBps", []).append((grain, float(match.group(5))))
     return {name: sorted_points(points) for name, points in series.items()}
+
+
+def draw_bw(plt, run_name, path, out_path):
+    names = {"rd": "Read", "wr": "Write", "rdwr": "Read then write\n(read + write bytes)"}
+    rows = [match.groups() for match in map(BW_MAX.match, data_lines(path)) if match]
+    if not rows:
+        return False
+    fig, ax = plt.subplots(figsize=(6.4, 4.8))
+    bars = ax.bar(
+        [names.get(op, op) for op, _, _ in rows],
+        [float(mbps) / 1000 for _, mbps, _ in rows],
+        width=0.55,
+    )
+    ax.bar_label(bars, fmt="%.2f", padding=3)
+    ax.margins(y=0.12)
+    ax.set_ylabel("Bandwidth (GB/s)")
+    ax.set_title(f"Peak bandwidth  run {run_name}")
+    ax.grid(True, axis="y", linestyle="--", linewidth=0.5, alpha=0.7)
+    ax.set_axisbelow(True)
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=140)
+    plt.close(fig)
+    return True
 
 
 def ylabel_for(kind):
@@ -158,10 +188,21 @@ def main():
     drawn = []
     missing = []
 
-    for kind in PLOT_TYPES:
+    old_bw = [
+        kind for kind in OLD_BW_TYPES if (data_root / kind / f"{run_name}.log").exists()
+    ]
+    for kind in PLOT_TYPES + tuple(old_bw):
         path = data_root / kind / f"{run_name}.log"
         if not path.exists():
-            missing.append(str(path))
+            if kind != "bw" or not old_bw:
+                missing.append(str(path))
+            continue
+        if kind == "bw":
+            out_path = out_root / kind / f"{run_name}.png"
+            if draw_bw(plt, run_name, path, out_path):
+                drawn.append(out_path)
+            else:
+                missing.append(str(path))
             continue
         series = load_series(kind, path)
         if not series:

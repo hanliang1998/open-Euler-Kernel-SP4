@@ -10,7 +10,7 @@ ublmbench 的计时访问由 CPU 发出。这里每一次计时访问都由 GPU 
 |--------|-----------|--------|
 | `check` | 数据校验 | GPU 读 CPU 写入的数据，GPU 写完后 CPU 再核对 |
 | `lat_rd` | `lat_mem_rd_ub` | 指针追逐读时延。默认随机顺序，也可 `seq` |
-| `lat_wr` | `lat_mem_wr_ub` | `(追逐 + 写 + membar) - (追逐 + membar)` |
+| `lat_wr` | `lat_mem_wr_ub` | `(追逐 + 写 + membar.sys) - (追逐 + membar.sys)` |
 | `traverse` | `traverse_lat_rd_ub_64B` | 按粒度顺序读完整块 64MB |
 | `bw` | `bw_mem_ub` / `bw_mem_ub_64B` | `rd wr rdwr frd fwr frdwr` |
 
@@ -20,7 +20,7 @@ A100 一条访存指令最多 16B。大于 16B 的粒度会拆成多条 16B 访�
 
 稀疏带宽 `rd` / `wr` / `rdwr` 的步长是粒度的 4 倍，和 ublmbench 一样。满带宽 `frd` / `fwr` / `frdwr` 按粒度连续访问。步长会向上对齐到该粒度所用指令的对齐要求，所以 264B 和 656B 的满带宽步长分别是 272B 和 656B。
 
-带宽按 GPU 实际发出的读写字节计算，`rdwr` 和 `frdwr` 把读和写都算进去。ublmbench 的带宽数字按整块缓冲区大小计算，稀疏访问时两边的数字不能直接对比。4B 写时延的指针追逐仍用 8B 读取下一个下标。
+带宽按 GPU 实际发出的读写字节计算，`rdwr` 和 `frdwr` 把读和写都算进去。ublmbench 的带宽数字按整块缓冲区大小计算，稀疏访问时两边的数字不能直接对比。4B 写时延的指针追逐仍用 8B 读取下一个下标。时延测试使用 `volatile` 读写，避免编译器删掉 4B、8B 基准轮里的追逐读。写时延在每一步用 `membar.sys` 等待这次访问在系统范围内完成。
 
 读时延使用 64MB 工作集，大于 A100 的 L2，随机追逐基本落在远端 DRAM。时延和遍历用 GPU `clock64` 计时，带宽用 CUDA event 计时。每项先预热，再取 3 次的中位数。
 

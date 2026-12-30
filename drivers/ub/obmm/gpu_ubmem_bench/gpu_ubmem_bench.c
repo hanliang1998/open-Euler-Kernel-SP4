@@ -445,22 +445,24 @@ static void emit_loaded_piece(char *dst, size_t dst_size, int first, int wide)
 }
 
 static void emit_access(char *dst, size_t dst_size, unsigned int grain, int write,
-			const char *addr_reg)
+			const char *addr_reg, int volat)
 {
 	unsigned int off = 0;
 	int first = 1;
 	char line[192];
+	const char *ld = volat ? "ld.volatile.global" : "ld.global.ca";
+	const char *st = volat ? "st.volatile.global" : "st.global";
 
 	while (off + 16U <= grain) {
 		if (write) {
 			snprintf(line, sizeof(line),
-				 " st.global.v2.u64 [%s+%u], {%%rd8, %%rd9};\n",
-				 addr_reg, off);
+				 " %s.v2.u64 [%s+%u], {%%rd8, %%rd9};\n",
+				 st, addr_reg, off);
 			append_ptx(dst, dst_size, line);
 		} else {
 			snprintf(line, sizeof(line),
-				 " ld.global.ca.v2.u64 {%%rd6, %%rd7}, [%s+%u];\n",
-				 addr_reg, off);
+				 " %s.v2.u64 {%%rd6, %%rd7}, [%s+%u];\n",
+				 ld, addr_reg, off);
 			append_ptx(dst, dst_size, line);
 			emit_loaded_piece(dst, dst_size, first, 1);
 			first = 0;
@@ -469,12 +471,12 @@ static void emit_access(char *dst, size_t dst_size, unsigned int grain, int writ
 	}
 	if (off + 8U <= grain) {
 		if (write) {
-			snprintf(line, sizeof(line), " st.global.u64 [%s+%u], %%rd8;\n",
-				 addr_reg, off);
+			snprintf(line, sizeof(line), " %s.u64 [%s+%u], %%rd8;\n",
+				 st, addr_reg, off);
 			append_ptx(dst, dst_size, line);
 		} else {
-			snprintf(line, sizeof(line), " ld.global.ca.u64 %%rd6, [%s+%u];\n",
-				 addr_reg, off);
+			snprintf(line, sizeof(line), " %s.u64 %%rd6, [%s+%u];\n",
+				 ld, addr_reg, off);
 			append_ptx(dst, dst_size, line);
 			emit_loaded_piece(dst, dst_size, first, 0);
 			first = 0;
@@ -483,14 +485,14 @@ static void emit_access(char *dst, size_t dst_size, unsigned int grain, int writ
 	}
 	if (off + 4U <= grain) {
 		if (write) {
-			snprintf(line, sizeof(line), " st.global.u32 [%s+%u], %%r8;\n",
-				 addr_reg, off);
+			snprintf(line, sizeof(line), " %s.u32 [%s+%u], %%r8;\n",
+				 st, addr_reg, off);
 			append_ptx(dst, dst_size, line);
 		} else {
 			snprintf(line, sizeof(line),
-				 " ld.global.ca.u32 %%r6, [%s+%u];\n"
+				 " %s.u32 %%r6, [%s+%u];\n"
 				 " cvt.u64.u32 %%rd6, %%r6;\n",
-				 addr_reg, off);
+				 ld, addr_reg, off);
 			append_ptx(dst, dst_size, line);
 			emit_loaded_piece(dst, dst_size, first, 0);
 			first = 0;
@@ -512,7 +514,7 @@ static void build_lat_rd_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 	int n;
 
 	access[0] = '\0';
-	emit_access(access, sizeof(access), grain, 0, "%rd5");
+	emit_access(access, sizeof(access), grain, 0, "%rd5", 1);
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry lat_rd(.param .u64 base, .param .u32 stride,"
@@ -554,9 +556,9 @@ static void build_lat_wr_ptx(char *ptx, size_t ptx_size, unsigned int grain, int
 
 	load_access[0] = '\0';
 	store_access[0] = '\0';
-	emit_access(load_access, sizeof(load_access), chase_grain, 0, "%rd5");
+	emit_access(load_access, sizeof(load_access), chase_grain, 0, "%rd5", 1);
 	if (with_store)
-		emit_access(store_access, sizeof(store_access), grain, 1, "%rd5");
+		emit_access(store_access, sizeof(store_access), grain, 1, "%rd5", 1);
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry lat_wr(.param .u64 base, .param .u32 stride,"
@@ -578,8 +580,9 @@ static void build_lat_wr_ptx(char *ptx, size_t ptx_size, unsigned int grain, int
 		     " add.u64 %%rd5, %%rd1, %%rd5;\n"
 		     "%s"
 		     " cvt.u32.u64 %%r3, %%rd6;\n"
+		     " add.u64 %%rd4, %%rd4, %%rd6;\n"
 		     "%s"
-		     " membar.gl;\n"
+		     " membar.sys;\n"
 		     " sub.u32 %%r2, %%r2, 1;\n"
 		     " setp.ne.u32 %%p, %%r2, 0;\n"
 		     " @%%p bra loop;\n"
@@ -598,7 +601,7 @@ static void build_traverse_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 	int n;
 
 	access[0] = '\0';
-	emit_access(access, sizeof(access), grain, 0, "%rd5");
+	emit_access(access, sizeof(access), grain, 0, "%rd5", 1);
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry traverse(.param .u64 base, .param .u32 stride,"
@@ -641,9 +644,9 @@ static void build_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, const c
 	load_access[0] = '\0';
 	store_access[0] = '\0';
 	if (do_load)
-		emit_access(load_access, sizeof(load_access), grain, 0, "%rd5");
+		emit_access(load_access, sizeof(load_access), grain, 0, "%rd5", 0);
 	if (do_store)
-		emit_access(store_access, sizeof(store_access), grain, 1, "%rd5");
+		emit_access(store_access, sizeof(store_access), grain, 1, "%rd5", 0);
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry bw(.param .u64 base, .param .u32 stride,"

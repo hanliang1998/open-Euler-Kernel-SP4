@@ -5,7 +5,7 @@
  * importer, against memory borrowed as a cacheable NUMA node:
  *   check     GPU read and GPU write correctness
  *   lat_rd    pointer-chase read latency, random and sequential
- *   lat_wr    write latency = (chase + store + membar) - (chase + membar)
+ *   lat_wr    write latency = (chase + store + membar) - chase
  *   traverse  sequential read of the whole region
  *   bw        peak read, write and read-then-write bandwidth
  *
@@ -529,18 +529,22 @@ static void build_lat_rd_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 	finish_snprintf(n, ptx_size);
 }
 
-static void build_lat_wr_ptx(char *ptx, size_t ptx_size, unsigned int grain, int with_store)
+/* The chase needs an 8B index, because the 4B store would overwrite part of it. */
+static unsigned int lat_wr_chase_grain(unsigned int grain)
+{
+	return grain == 4U ? 8U : grain;
+}
+
+static void build_lat_wr_ptx(char *ptx, size_t ptx_size, unsigned int grain)
 {
 	char load_access[ACCESS_CAP];
 	char store_access[ACCESS_CAP];
-	unsigned int chase_grain = grain == 4U ? 8U : grain;
 	int n;
 
 	load_access[0] = '\0';
 	store_access[0] = '\0';
-	emit_access(load_access, sizeof(load_access), chase_grain, 0, "%rd5");
-	if (with_store)
-		emit_access(store_access, sizeof(store_access), grain, 1, "%rd5");
+	emit_access(load_access, sizeof(load_access), lat_wr_chase_grain(grain), 0, "%rd5");
+	emit_access(store_access, sizeof(store_access), grain, 1, "%rd5");
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry lat_wr(.param .u64 base, .param .u32 stride,"
@@ -862,82 +866,46 @@ static void run_lat_rd(unsigned int grain, int random)
 	       median3(ns[0], ns[1], ns[2]), steps);
 }
 
-static unsigned long long run_lat_wr_once(const char *ptx, unsigned int stride, unsigned int steps)
+/*
+ * Every run starts from a freshly written, flushed chain, so the write run and
+ * the read run it is compared with see the same memory state and steps.
+ */
+static double lat_wr_run_ns(const char *ptx, const char *entry, unsigned int stride,
+			    unsigned int steps, int random)
 {
-	CUmodule module = load_ptx(ptx);
-	CUfunction fn;
-	CUdeviceptr cycles_dev = 0;
-	CUdeviceptr sink_dev = 0;
-	CUresult ret;
-	void *args[5];
-	unsigned long long cycles = 0;
-
-	ret = cuModuleGetFunction(&fn, module, "lat_wr");
-	if (ret)
-		die_cu("lat_wr", ret);
-	ret = cuMemAlloc(&cycles_dev, sizeof(cycles));
-	if (ret)
-		die_cu("alloc cycles", ret);
-	ret = cuMemAlloc(&sink_dev, sizeof(cycles));
-	if (ret)
-		die_cu("alloc sink", ret);
-	args[0] = &g_dev;
-	args[1] = &stride;
-	args[2] = &steps;
-	args[3] = &cycles_dev;
-	args[4] = &sink_dev;
-	launch(fn, 1, 1, args);
-	ret = cuCtxSynchronize();
-	if (ret)
-		die_cu("sync", ret);
-	ret = cuMemcpyDtoH(&cycles, cycles_dev, sizeof(cycles));
-	if (ret)
-		die_cu("copy cycles", ret);
-	cuMemFree(sink_dev);
-	cuMemFree(cycles_dev);
-	cuModuleUnload(module);
-	return cycles;
+	fill_chase(g_host, 8U, stride, random);
+	return cycles_to_ns(run_cycle_kernel(ptx, entry, stride, steps, NULL), steps);
 }
 
 static void run_lat_wr(unsigned int grain, int random)
 {
-	char ptx_store[PTX_CAP];
-	char ptx_base[PTX_CAP];
+	char ptx_wr[PTX_CAP];
+	char ptx_rd[PTX_CAP];
 	unsigned int stride = lat_stride(grain);
 	unsigned int steps = LAT_STORE_ITERS;
 	unsigned int slots = (unsigned int)(REGION_BYTES / stride);
-	unsigned int index_bytes = 8U;
 	unsigned int rep;
 	double raw[REPS];
-	double base[REPS];
+	double rd[REPS];
 	double diff[REPS];
 
 	if (steps > slots)
 		steps = slots;
-	build_lat_wr_ptx(ptx_store, sizeof(ptx_store), grain, 1);
-	build_lat_wr_ptx(ptx_base, sizeof(ptx_base), grain, 0);
+	build_lat_wr_ptx(ptx_wr, sizeof(ptx_wr), grain);
+	build_lat_rd_ptx(ptx_rd, sizeof(ptx_rd), lat_wr_chase_grain(grain));
 
-	fill_chase(g_host, index_bytes, stride, random);
-	(void)run_lat_wr_once(ptx_store, stride, steps);
-	fill_chase(g_host, index_bytes, stride, random);
-	(void)run_lat_wr_once(ptx_base, stride, steps);
+	(void)lat_wr_run_ns(ptx_wr, "lat_wr", stride, steps, random);
+	(void)lat_wr_run_ns(ptx_rd, "lat_rd", stride, steps, random);
 
 	for (rep = 0; rep < REPS; rep++) {
-		unsigned long long store_cycles;
-		unsigned long long base_cycles;
-
-		fill_chase(g_host, index_bytes, stride, random);
-		store_cycles = run_lat_wr_once(ptx_store, stride, steps);
-		fill_chase(g_host, index_bytes, stride, random);
-		base_cycles = run_lat_wr_once(ptx_base, stride, steps);
-		raw[rep] = cycles_to_ns(store_cycles, steps);
-		base[rep] = cycles_to_ns(base_cycles, steps);
-		diff[rep] = raw[rep] - base[rep];
+		raw[rep] = lat_wr_run_ns(ptx_wr, "lat_wr", stride, steps, random);
+		rd[rep] = lat_wr_run_ns(ptx_rd, "lat_rd", stride, steps, random);
+		diff[rep] = raw[rep] - rd[rep];
 	}
-	printf("lat_wr grain=%u gpu_ops=%u stride=%u order=%s raw_ns=%.2f base_ns=%.2f ns=%.2f steps=%u\n",
+	printf("lat_wr grain=%u gpu_ops=%u stride=%u order=%s raw_ns=%.2f rd_ns=%.2f ns=%.2f steps=%u\n",
 	       grain, gpu_ops(grain), stride, random ? "random" : "seq",
 	       median3(raw[0], raw[1], raw[2]),
-	       median3(base[0], base[1], base[2]),
+	       median3(rd[0], rd[1], rd[2]),
 	       median3(diff[0], diff[1], diff[2]),
 	       steps);
 }
@@ -1072,6 +1040,7 @@ static void run_all(void)
 		run_lat_rd(k_grains[i], 1);
 		run_lat_rd(k_grains[i], 0);
 		run_lat_wr(k_grains[i], 1);
+		run_lat_wr(k_grains[i], 0);
 		run_traverse(k_grains[i]);
 	}
 	run_bw_all();
@@ -1090,9 +1059,7 @@ static void dump_ptx(unsigned int grain)
 	fputs(ptx, stdout);
 	build_lat_rd_ptx(ptx, sizeof(ptx), grain);
 	fputs(ptx, stdout);
-	build_lat_wr_ptx(ptx, sizeof(ptx), grain, 1);
-	fputs(ptx, stdout);
-	build_lat_wr_ptx(ptx, sizeof(ptx), grain, 0);
+	build_lat_wr_ptx(ptx, sizeof(ptx), grain);
 	fputs(ptx, stdout);
 	build_traverse_ptx(ptx, sizeof(ptx), grain);
 	fputs(ptx, stdout);

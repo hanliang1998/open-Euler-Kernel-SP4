@@ -59,24 +59,64 @@ probe()
 	rm -f "$file" "$file.o"
 }
 
+find_libcuda()
+{
+	local candidate
+	for candidate in \
+		/usr/lib64/libcuda.so.1 \
+		/usr/lib64/libcuda.so \
+		/lib64/libcuda.so.1 \
+		"$CUDA_HOME/lib64/libcuda.so" \
+		"$CUDA_HOME/lib64/stubs/libcuda.so"; do
+		if [[ -e "$candidate" ]]; then
+			echo "$candidate"
+			return 0
+		fi
+	done
+	return 1
+}
+
+lib_has_symbol()
+{
+	local lib=$1
+	local symbol=$2
+	nm -D "$lib" 2>/dev/null | grep -q "[[:space:]]${symbol}$"
+}
+
+LIBCUDA=$(find_libcuda) || {
+	echo "libcuda.so not found" >&2
+	exit 1
+}
+echo "using libcuda: $LIBCUDA"
+
 defs=()
-defs+=($(probe NVBW_HAVE_LE_API '#include <cuda.h>
+# Headers in CUDA 13.5 declare these APIs, but the installed driver library
+# may not export them. Enable the feature only when both sides agree.
+if lib_has_symbol "$LIBCUDA" cuLogicalEndpointCreate; then
+	defs+=($(probe NVBW_HAVE_LE_API '#include <cuda.h>
 void test() { CUlogicalEndpointProp p = {}; (void)p; }
 int main() { return 0; }'))
-defs+=($(probe NVBW_HAVE_LE_DEVICE_ATTRS '#include <cuda.h>
+	defs+=($(probe NVBW_HAVE_LE_DEVICE_ATTRS '#include <cuda.h>
 int main() {
     auto a = CU_DEVICE_ATTRIBUTE_LOGICAL_ENDPOINT_UNICAST_SUPPORTED;
     auto b = CU_DEVICE_ATTRIBUTE_LOGICAL_ENDPOINT_SUPPORTED_HANDLE_TYPES;
     (void)a; (void)b;
     return 0;
 }'))
-defs+=($(probe NVBW_HAVE_FABRIC_CPY_API '#include <cuda.h>
+else
+	echo "libcuda does not export cuLogicalEndpointCreate; LE tests disabled"
+fi
+if lib_has_symbol "$LIBCUDA" cuFabricCpyBatchAsync; then
+	defs+=($(probe NVBW_HAVE_FABRIC_CPY_API '#include <cuda.h>
 int main() {
     CUDA_FABRIC_COPY_BATCH_OP op = {};
     (void)cuFabricCpyBatchAsync;
     (void)op;
     return 0;
 }'))
+else
+	echo "libcuda does not export cuFabricCpyBatchAsync; fabric copy tests disabled"
+fi
 defs+=($(probe NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT '#include <cuda.h>
 int main() {
     CUmemAllocationProp p = {};
@@ -148,7 +188,8 @@ nvcc -std=c++17 -O2 -arch="sm_${CUDA_ARCH}" "${inc[@]}" "${defs[@]}" -c kernels_
 echo "link nvbandwidth"
 g++ -o nvbandwidth ./*.o \
 	-L"$CUDA_HOME/lib64" -L/usr/lib64 \
-	-lcudart -lcuda -lnvidia-ml -ldl
+	-lcudart -lcuda -lnvidia-ml -ldl \
+	-Wl,-rpath,"$CUDA_HOME/lib64"
 
 echo "built $NVBW_DIR/nvbandwidth"
 "$NVBW_DIR/nvbandwidth" --version

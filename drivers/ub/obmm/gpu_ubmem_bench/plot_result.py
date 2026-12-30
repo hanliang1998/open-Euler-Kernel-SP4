@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Draw one figure per result type for a split run number."""
+"""Draw the figures for a split run number.
+
+Read and write latency share one figure. Write latency is the time of a chase
+step with a store and a membar, minus the read latency of the same grain.
+Older logs recorded raw_ns and base_ns only, so for those the read latency is
+taken from the lat_rd rows of the same run.
+"""
 
 import argparse
 import re
@@ -7,8 +13,6 @@ import sys
 from pathlib import Path
 
 PLOT_TYPES = (
-    "lat_rd",
-    "lat_wr",
     "traverse",
     "bw",
 )
@@ -29,7 +33,7 @@ LAT_RD = re.compile(
 )
 LAT_WR = re.compile(
     r"^lat_wr grain=(\d+) gpu_ops=(\d+) stride=(\d+) order=(\w+) "
-    r"raw_ns=([0-9.]+) base_ns=([0-9.]+) ns=([0-9.]+) steps=(\d+)$"
+    r"raw_ns=([0-9.]+) (rd_ns|base_ns)=[0-9.]+ ns=(-?[0-9.]+) steps=(\d+)$"
 )
 TRAVERSE = re.compile(
     r"^traverse grain=(\d+) gpu_ops=(\d+) stride=(\d+) "
@@ -63,22 +67,7 @@ def sorted_points(points):
 def load_series(kind, path):
     series = {}
     for line in data_lines(path):
-        if kind == "lat_rd":
-            match = LAT_RD.match(line)
-            if not match:
-                continue
-            grain = int(match.group(1))
-            order = match.group(4)
-            series.setdefault(order, []).append((grain, float(match.group(5))))
-        elif kind == "lat_wr":
-            match = LAT_WR.match(line)
-            if not match:
-                continue
-            grain = int(match.group(1))
-            series.setdefault("raw_ns", []).append((grain, float(match.group(5))))
-            series.setdefault("base_ns", []).append((grain, float(match.group(6))))
-            series.setdefault("ns", []).append((grain, float(match.group(7))))
-        elif kind == "traverse":
+        if kind == "traverse":
             match = TRAVERSE.match(line)
             if not match:
                 continue
@@ -93,6 +82,56 @@ def load_series(kind, path):
             grain = int(match.group(2))
             series.setdefault("MBps", []).append((grain, float(match.group(5))))
     return {name: sorted_points(points) for name, points in series.items()}
+
+
+def read_latency(rows):
+    """Return {order: {grain: ns}}."""
+    result = {}
+    for match in filter(None, map(LAT_RD.match, rows)):
+        result.setdefault(match.group(4), {})[int(match.group(1))] = float(match.group(5))
+    return result
+
+
+def write_latency(rows, reads):
+    """Return {order: {grain: ns}}, with ns = raw_ns - read latency."""
+    result = {}
+    for match in filter(None, map(LAT_WR.match, rows)):
+        grain, order = int(match.group(1)), match.group(4)
+        if match.group(6) == "rd_ns":
+            value = float(match.group(7))
+        elif grain in reads.get(order, {}):
+            value = float(match.group(5)) - reads[order][grain]
+        else:
+            print(f"no {order} read latency for grain {grain}, write point left out")
+            continue
+        result.setdefault(order, {})[grain] = value
+    return result
+
+
+def pick_order(by_order, wanted):
+    if wanted in by_order or not by_order:
+        return wanted
+    return next(iter(by_order))
+
+
+def load_latency(data_root, run_name, wanted):
+    def rows(kind):
+        path = data_root / kind / f"{run_name}.log"
+        return data_lines(path) if path.exists() else []
+
+    reads = read_latency(rows("lat_rd"))
+    # The unsplit log still has the rows that were deleted from lat_rd.
+    all_reads = read_latency(rows("raw"))
+    for order, points in reads.items():
+        all_reads.setdefault(order, {}).update(points)
+    writes = write_latency(rows("lat_wr"), all_reads)
+
+    series = {}
+    for name, by_order in (("Read", reads), ("Write", writes)):
+        order = pick_order(by_order, wanted)
+        if order in by_order:
+            series[f"{name} ({order})"] = sorted(by_order[order].items())
+    return series
 
 
 def draw_bw(plt, run_name, path, out_path):
@@ -124,13 +163,12 @@ def ylabel_for(kind):
         return "Bandwidth (MB/s)"
     if kind == "traverse":
         return "Latency per access (ns)"
-    return "Latency (ns)"
+    return "Latency (ns, log scale)"
 
 
 def title_for(kind, run_name):
     names = {
-        "lat_rd": "Read latency",
-        "lat_wr": "Write latency",
+        "latency": "Read and write latency",
         "traverse": "Traverse latency",
         "bw_rd": "Sparse read bandwidth",
         "bw_wr": "Sparse write bandwidth",
@@ -142,14 +180,44 @@ def title_for(kind, run_name):
     return f"{names[kind]}  run {run_name}"
 
 
+def label_points(ax, series, positions):
+    """Print each value, above the highest curve at that grain and below the others."""
+    from matplotlib.patheffects import withStroke
+
+    # A white outline keeps the digits readable where a curve runs through them.
+    outline = [withStroke(linewidth=3, foreground="white")]
+    highest = {}
+    for points in series.values():
+        for grain, value in points:
+            highest[grain] = max(value, highest.get(grain, value))
+    for line, points in zip(ax.get_lines(), series.values()):
+        for grain, value in points:
+            above = value == highest[grain]
+            ax.annotate(
+                f"{value:.1f}",
+                (positions[grain], value),
+                xytext=(0, 7 if above else -7),
+                textcoords="offset points",
+                ha="center",
+                va="bottom" if above else "top",
+                fontsize=8,
+                color=line.get_color(),
+                path_effects=outline,
+            )
+
+
 def draw_one(plt, kind, run_name, series, out_path):
-    fig, ax = plt.subplots(figsize=(9.2, 4.8))
+    fig, ax = plt.subplots(figsize=(11, 5.6))
     grains = sorted({grain for points in series.values() for grain, _ in points})
     positions = {grain: index for index, grain in enumerate(grains)}
     for name, points in series.items():
         xs = [positions[grain] for grain, _ in points]
         ys = [value for _, value in points]
         ax.plot(xs, ys, marker="o", linewidth=1.6, label=name)
+    if kind == "latency":
+        ax.set_yscale("log")
+    label_points(ax, series, positions)
+    ax.margins(x=0.05, y=0.1)
     ax.set_xlabel("Grain (bytes)")
     ax.set_ylabel(ylabel_for(kind))
     ax.set_title(title_for(kind, run_name))
@@ -157,7 +225,7 @@ def draw_one(plt, kind, run_name, series, out_path):
     ax.set_xticklabels([str(grain) for grain in grains])
     ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.7)
     if len(series) > 1:
-        ax.legend()
+        ax.legend(loc="upper left")
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=140)
@@ -171,6 +239,12 @@ def main():
     parser.add_argument("run", help="run number, for example 001 or 1")
     parser.add_argument("--data", default="runtest", help="split data directory")
     parser.add_argument("--out", default="runplot", help="figure directory")
+    parser.add_argument(
+        "--order",
+        choices=("seq", "random"),
+        default="seq",
+        help="access order to draw in the latency figure, default: seq",
+    )
     args = parser.parse_args()
 
     try:
@@ -187,6 +261,14 @@ def main():
     out_root = Path(args.out)
     drawn = []
     missing = []
+
+    latency = load_latency(data_root, run_name, args.order)
+    if latency:
+        out_path = out_root / "latency" / f"{run_name}.png"
+        draw_one(plt, "latency", run_name, latency, out_path)
+        drawn.append(out_path)
+    else:
+        missing.append(str(data_root / "lat_rd" / f"{run_name}.log"))
 
     old_bw = [
         kind for kind in OLD_BW_TYPES if (data_root / kind / f"{run_name}.log").exists()

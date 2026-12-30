@@ -10,7 +10,7 @@ ublmbench 的计时访问由 CPU 发出。这里每一次计时访问都由 GPU 
 |--------|-----------|--------|
 | `check` | 数据校验 | GPU 读 CPU 写入的数据，GPU 写完后 CPU 再核对 |
 | `lat_rd` | `lat_mem_rd_ub` | 指针追逐读时延。默认随机顺序，也可 `seq` |
-| `lat_wr` | `lat_mem_wr_ub` | `(追逐 + 写 + membar.sys) - (追逐 + membar.sys)` |
+| `lat_wr` | `lat_mem_wr_ub` | `(追逐 + 写 + membar.sys) - 同粒度的读时延`。默认随机顺序，也可 `seq` |
 | `traverse` | `traverse_lat_rd_ub_64B` | 按粒度顺序读完整块 64MB |
 | `bw` | `bw_mem_ub` | 带宽上限：`rd` 读、`wr` 写、`rdwr` 读后写，各输出一行 |
 
@@ -26,7 +26,17 @@ bw op=rd max_MBps=<带宽> threads=<达到最高带宽时的线程数>
 
 `rdwr` 的每个线程先读 16B，加 1 后写回原地址，带宽把读和写的字节都算进去，单方向是它的一半。
 
-4B 写时延的指针追逐仍用 8B 读取下一个下标。时延测试使用 `volatile` 读写，避免编译器删掉 4B、8B 基准轮里的追逐读。写时延在每一步用 `membar.sys` 等待这次访问在系统范围内完成。
+写时延每一步先读下一个下标，再写同一个位置，最后用 `membar.sys` 等待写入在系统范围内完成。输出三个时间：
+
+```text
+raw_ns   读 + 写 + membar.sys 的总时间
+rd_ns    同粒度、同顺序、同步数的读时延，每次测之前同样重写指针链并清 CPU 缓存
+ns       raw_ns - rd_ns，即写入并确认完成的时间
+```
+
+`ns` 包含 `membar.sys` 自身的等待。4B 到 32B 时，不写只等待也要差不多的时间，所以这几个粒度的 `ns` 主要是等待的开销，不能当作写入单独的耗时。
+
+4B 写时延的指针追逐仍用 8B 读取下一个下标，`rd_ns` 也按 8B 测。时延测试使用 `volatile` 读写，避免编译器删掉没有用到的读。
 
 读时延使用 64MB 工作集，大于 A100 的 L2，随机追逐基本落在远端 DRAM。时延和遍历用 GPU `clock64` 计时，带宽用 CUDA event 计时。每项先预热，再取 3 次的中位数。
 
@@ -61,7 +71,7 @@ node1 保持内存借出。在 node2 上先建立 cacheable NUMA 借用：
 ./gpu_ubmem_bench check <numa-id>
 ./gpu_ubmem_bench lat_rd <numa-id> 64 random
 ./gpu_ubmem_bench lat_rd <numa-id> 64 seq
-./gpu_ubmem_bench lat_wr <numa-id> 64
+./gpu_ubmem_bench lat_wr <numa-id> 64 seq
 ./gpu_ubmem_bench traverse <numa-id> 64
 ./gpu_ubmem_bench bw <numa-id>
 ./gpu_ubmem_bench all <numa-id>
@@ -111,7 +121,17 @@ python3 -m pip install matplotlib
 python3 plot_result.py 001
 ```
 
-图和数据分开存放。编号 `001` 的图在 `runplot/<类型>/001.png`，例如 `runplot/lat_rd/001.png`。时延和遍历画曲线，带宽画三根柱子。`check` 只有核对结果，不画图。旧版按粒度测带宽的日志仍可拆分和画图，结果在 `bw_rd`、`bw_frd` 等目录。
+图和数据分开存放，编号 `001` 的图是：
+
+```text
+runplot/latency/001.png     读时延和写时延，画在同一张图
+runplot/traverse/001.png    遍历
+runplot/bw/001.png          带宽上限，三根柱子
+```
+
+曲线的每个点都标出数值。时延图默认画顺序访问（`seq`），加 `--order random` 画随机访问。旧日志的写时延只有 `raw_ns` 和 `base_ns`，画图时会改用 `raw_ns` 减去同一次测试里同粒度、同顺序的读时延。旧日志的写时延只测了随机顺序，图例会标明。
+
+`check` 只有核对结果，不画图。旧版按粒度测带宽的日志仍可拆分和画图，结果在 `bw_rd`、`bw_frd` 等目录。
 
 ## 用 nvbandwidth 交叉验证
 

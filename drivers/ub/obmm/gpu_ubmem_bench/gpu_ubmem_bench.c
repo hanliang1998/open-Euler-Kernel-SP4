@@ -63,6 +63,7 @@
 /* Larger than the 40MB A100 L2, so a pass evicts what the previous one cached. */
 #define L2_FLUSH_BYTES (128UL * 1024UL * 1024UL)
 #define PAGE_BYTES 4096U
+/* Kept so old 656B page logs stay comparable. New runs sweep k_page_grains. */
 #define PAGE_RECORD 656U
 /* A100: 108 SMs, and at most 64 warps resident on one SM. */
 #define PAGE_BW_WARPS (64U * 108U)
@@ -88,6 +89,10 @@ static const char *k_bw_ops[] = { "rd", "wr", "rdwr" };
 static const unsigned int k_bw_blocks[] = { 16, 32, 64, 128, 256, 512 };
 static const char *k_scatter_ops[] = { "h2d", "d2h" };
 static const unsigned int k_scatter_warps[] = { 1, 4, 16, 64, 256, 1024, 2048, 4096 };
+/* Page test grains: powers of two up to one 4K page, plus the earlier 656B case. */
+static const unsigned int k_page_grains[] = {
+	4, 8, 16, 32, 64, 128, 256, 512, 656, 1024, 2048, 4096
+};
 
 static void die(const char *msg)
 {
@@ -1408,70 +1413,155 @@ static void run_scatter_all(void)
 		run_scatter(k_scatter_ops[i]);
 }
 
-/*
- * w1: one warp reads the first 656B of a page. Lane i reads 16B at i*16, then
- * lanes 0..8 read the remaining 144B. Both loads are issued before either is
- * used, so the page is done only when the later load returns.
- *
- * w2: two warps share a page. Warp 0 reads the first 512B, warp 1 reads the
- * last 144B. They do not wait for each other inside the bandwidth kernel.
- */
-static void build_page_bw_ptx(char *ptx, size_t ptx_size, int pair)
+/* One warp covers 512B in one instruction. Smaller grains still use one warp. */
+static unsigned int page_grain_warps(unsigned int grain)
 {
-	const char *body;
+	if (grain <= 512U)
+		return 1U;
+	return (grain + 511U) / 512U;
+}
+
+static unsigned int page_line_bytes(unsigned int grain)
+{
+	return (grain + 127U) & ~127U;
+}
+
+/*
+ * Emit the loads for one page grain.
+ *
+ * one_warp: a single warp issues every 512B piece, back to back.
+ * otherwise: warp w reads bytes [w*512, min(grain, (w+1)*512)).
+ * Pieces below 16B use one thread and a 4B or 8B load.
+ */
+static void emit_page_loads(char *dst, size_t cap, unsigned int grain, int one_warp,
+			    int latency)
+{
+	unsigned int chunks = (grain + 511U) / 512U;
+	unsigned int chunk;
+	unsigned int reg = 0;
+	char line[192];
+
+	for (chunk = 0; chunk < chunks; chunk++) {
+		unsigned int off = chunk * 512U;
+		unsigned int left = grain - off;
+		unsigned int piece = left > 512U ? 512U : left;
+		unsigned int lanes = piece >= 16U ? piece / 16U : 1U;
+		const char *pred = "";
+
+		if (!one_warp && chunks > 1U) {
+			snprintf(line, sizeof(line), " setp.eq.u32 %%q, %%r5, %u;\n", chunk);
+			append_ptx(dst, cap, line);
+			pred = "@%q ";
+		}
+		if (lanes < WARP_THREADS || piece < 16U) {
+			snprintf(line, sizeof(line), " setp.lt.u32 %%p3, %%r7, %u;\n", lanes);
+			append_ptx(dst, cap, line);
+			if (pred[0])
+				append_ptx(dst, cap, " and.pred %p3, %p3, %q;\n");
+			pred = "@%p3 ";
+		}
+		if (piece == 4U) {
+			snprintf(line, sizeof(line),
+				 " %sld.global.u32 %%r6, [%%rd5];\n"
+				 " %scvt.u64.u32 %%rd%u, %%r6;\n",
+				 pred, pred, 16U + reg);
+			append_ptx(dst, cap, line);
+			reg++;
+		} else if (piece == 8U) {
+			snprintf(line, sizeof(line), " %sld.global.u64 %%rd%u, [%%rd5];\n",
+				 pred, 16U + reg);
+			append_ptx(dst, cap, line);
+			reg++;
+		} else {
+			snprintf(line, sizeof(line),
+				 " %sld.global.v2.u64 {%%rd%u, %%rd%u}, [%%rd8+%u];\n",
+				 pred, 16U + reg, 17U + reg, off);
+			append_ptx(dst, cap, line);
+			reg += 2U;
+		}
+		(void)latency;
+	}
+	if (reg > 16U)
+		die("page grain needs more load registers");
+}
+
+static void emit_page_use(char *dst, size_t cap, unsigned int grain, int one_warp, int latency)
+{
+	unsigned int chunks = (grain + 511U) / 512U;
+	unsigned int chunk;
+	unsigned int reg = 0;
+	char line[192];
+
+	for (chunk = 0; chunk < chunks; chunk++) {
+		unsigned int off = chunk * 512U;
+		unsigned int left = grain - off;
+		unsigned int piece = left > 512U ? 512U : left;
+		unsigned int lanes = piece >= 16U ? piece / 16U : 1U;
+		const char *pred = "";
+
+		if (!one_warp && chunks > 1U) {
+			snprintf(line, sizeof(line), " setp.eq.u32 %%q, %%r5, %u;\n", chunk);
+			append_ptx(dst, cap, line);
+			pred = "@%q ";
+		}
+		if (lanes < WARP_THREADS || piece < 16U) {
+			snprintf(line, sizeof(line), " setp.lt.u32 %%p3, %%r7, %u;\n", lanes);
+			append_ptx(dst, cap, line);
+			if (pred[0])
+				append_ptx(dst, cap, " and.pred %p3, %p3, %q;\n");
+			pred = "@%p3 ";
+		}
+		if (latency) {
+			/* Shared stores wait for the loads; the barrier waits for the stores. */
+			if (piece < 16U) {
+				snprintf(line, sizeof(line),
+					 " %sst.shared.u64 [page_buf], %%rd%u;\n",
+					 pred, 16U + reg);
+				append_ptx(dst, cap, line);
+				reg++;
+			} else {
+				snprintf(line, sizeof(line),
+					 " mul.wide.u32 %%rd7, %%r7, 16;\n"
+					 " mov.u64 %%rd9, page_buf;\n"
+					 " add.u64 %%rd9, %%rd9, %%rd7;\n"
+					 " %sst.shared.v2.u64 [%%rd9+%u], {%%rd%u, %%rd%u};\n",
+					 pred, off, 16U + reg, 17U + reg);
+				append_ptx(dst, cap, line);
+				reg += 2U;
+			}
+		} else if (piece < 16U) {
+			snprintf(line, sizeof(line), " %sadd.u64 %%rd4, %%rd4, %%rd%u;\n",
+				 pred, 16U + reg);
+			append_ptx(dst, cap, line);
+			reg++;
+		} else {
+			snprintf(line, sizeof(line),
+				 " %sadd.u64 %%rd4, %%rd4, %%rd%u;\n"
+				 " %sadd.u64 %%rd4, %%rd4, %%rd%u;\n",
+				 pred, 16U + reg, pred, 17U + reg);
+			append_ptx(dst, cap, line);
+			reg += 2U;
+		}
+	}
+}
+
+static void build_page_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, int one_warp)
+{
+	char loads[ACCESS_CAP];
+	char uses[ACCESS_CAP];
+	unsigned int warps = one_warp ? 1U : page_grain_warps(grain);
 	int n;
 
-	if (!pair)
-		body =
-		     " shr.u32 %r6, %r5, 5;\n"
-		     " and.b32 %r7, %r4, 31;\n"
-		     " mul.wide.u32 %rd6, %r7, 16;\n"
-		     " setp.lt.u32 %q, %r7, 9;\n"
-		     "loop:\n"
-		     " setp.ge.u32 %p, %r6, %r1;\n"
-		     " @%p bra done;\n"
-		     " mul.wide.u32 %rd5, %r6, 4096;\n"
-		     " add.u64 %rd5, %rd1, %rd5;\n"
-		     " add.u64 %rd7, %rd5, %rd6;\n"
-		     " ld.global.v2.u64 {%rd8, %rd9}, [%rd7];\n"
-		     " @%q ld.global.v2.u64 {%rd10, %rd11}, [%rd7+512];\n"
-		     " add.u64 %rd4, %rd4, %rd8;\n"
-		     " add.u64 %rd4, %rd4, %rd9;\n"
-		     " @%q add.u64 %rd4, %rd4, %rd10;\n"
-		     " @%q add.u64 %rd4, %rd4, %rd11;\n"
-		     " add.u32 %r6, %r6, %r2;\n"
-		     " bra loop;\n";
-	else
-		body =
-		     " shr.u32 %r6, %r5, 6;\n"
-		     " shr.u32 %r8, %r4, 5;\n"
-		     " and.b32 %r7, %r4, 31;\n"
-		     " mul.wide.u32 %rd6, %r7, 16;\n"
-		     " setp.eq.u32 %q, %r8, 0;\n"
-		     " setp.lt.u32 %p, %r7, 9;\n"
-		     " not.pred %p3, %q;\n"
-		     " and.pred %p3, %p3, %p;\n"
-		     "loop:\n"
-		     " setp.ge.u32 %p2, %r6, %r1;\n"
-		     " @%p2 bra done;\n"
-		     " mul.wide.u32 %rd5, %r6, 4096;\n"
-		     " add.u64 %rd5, %rd1, %rd5;\n"
-		     " add.u64 %rd7, %rd5, %rd6;\n"
-		     " @%q ld.global.v2.u64 {%rd8, %rd9}, [%rd7];\n"
-		     " @%q add.u64 %rd4, %rd4, %rd8;\n"
-		     " @%q add.u64 %rd4, %rd4, %rd9;\n"
-		     " @%p3 ld.global.v2.u64 {%rd10, %rd11}, [%rd7+512];\n"
-		     " @%p3 add.u64 %rd4, %rd4, %rd10;\n"
-		     " @%p3 add.u64 %rd4, %rd4, %rd11;\n"
-		     " add.u32 %r6, %r6, %r2;\n"
-		     " bra loop;\n";
-
+	loads[0] = '\0';
+	uses[0] = '\0';
+	emit_page_loads(loads, sizeof(loads), grain, one_warp, 0);
+	emit_page_use(uses, sizeof(uses), grain, one_warp, 0);
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry page_bw(.param .u64 base, .param .u32 pages,"
 		     " .param .u32 groups, .param .u64 sink)\n{\n"
-		     " .reg .u64 %%rd<12>;\n .reg .u32 %%r<9>;\n"
-		     " .reg .pred %%p;\n .reg .pred %%q;\n .reg .pred %%p2;\n .reg .pred %%p3;\n"
+		     " .reg .u64 %%rd<40>;\n .reg .u32 %%r<9>;\n"
+		     " .reg .pred %%p;\n .reg .pred %%q;\n .reg .pred %%p3;\n"
 		     " ld.param.u64 %%rd1, [base];\n"
 		     " ld.param.u32 %%r1, [pages];\n"
 		     " ld.param.u32 %%r2, [groups];\n"
@@ -1479,85 +1569,90 @@ static void build_page_bw_ptx(char *ptx, size_t ptx_size, int pair)
 		     " mov.u32 %%r3, %%ctaid.x;\n"
 		     " mov.u32 %%r4, %%tid.x;\n"
 		     " mov.u32 %%r8, %%ntid.x;\n"
-		     " mad.lo.u32 %%r5, %%r3, %%r8, %%r4;\n"
+		     " mad.lo.u32 %%r0, %%r3, %%r8, %%r4;\n"
+		     " shr.u32 %%r5, %%r4, 5;\n"
+		     " and.b32 %%r7, %%r4, 31;\n"
+		     " shr.u32 %%r6, %%r0, %u;\n"
+		     " mul.wide.u32 %%rd6, %%r7, 16;\n"
 		     " mov.u64 %%rd4, 0;\n"
+		     "loop:\n"
+		     " setp.ge.u32 %%p, %%r6, %%r1;\n"
+		     " @%%p bra done;\n"
+		     " mul.wide.u32 %%rd5, %%r6, 4096;\n"
+		     " add.u64 %%rd5, %%rd1, %%rd5;\n"
+		     " add.u64 %%rd8, %%rd5, %%rd6;\n"
 		     "%s"
+		     "%s"
+		     " add.u32 %%r6, %%r6, %%r2;\n"
+		     " bra loop;\n"
 		     "done:\n"
 		     " setp.eq.u64 %%p, %%rd4, 0x5af3107a4000beef;\n"
 		     " @%%p st.global.u64 [%%rd3], %%rd4;\n"
 		     " ret;\n}\n",
-		     body);
+		     warps == 1U ? 5U : (warps == 2U ? 6U : warps == 4U ? 7U : 8U),
+		     loads, uses);
 	finish_snprintf(n, ptx_size);
 }
 
-/*
- * Two warps chase together. Both issue their loads, each thread adds what it
- * loaded, then the block waits. Only after that wait does lane 0 publish the
- * next page index, so the step ends when the slower warp's load has returned.
- */
-static void build_page_lat_w2_ptx(char *ptx, size_t ptx_size)
+static void build_page_lat_ptx(char *ptx, size_t ptx_size, unsigned int grain, int one_warp)
 {
-	int n = snprintf(ptx, ptx_size,
-		".version 8.3\n.target sm_80\n.address_size 64\n"
-		".visible .entry page_lat_w2(.param .u64 base, .param .u32 steps,"
-		" .param .u64 cycles, .param .u64 sink)\n{\n"
-		" .reg .u64 %%rd<12>;\n .reg .u32 %%r<8>;\n"
-		" .reg .pred %%p;\n .reg .pred %%q;\n .reg .pred %%p3;\n"
-		" .shared .align 8 .u64 head[64];\n"
-		" .shared .align 8 .u64 tail[18];\n"
-		" .shared .align 4 .u32 next_idx;\n"
-		" ld.param.u64 %%rd1, [base];\n"
-		" ld.param.u32 %%r2, [steps];\n"
-		" ld.param.u64 %%rd2, [cycles];\n"
-		" ld.param.u64 %%rd3, [sink];\n"
-		" mov.u32 %%r4, %%tid.x;\n"
-		" shr.u32 %%r5, %%r4, 5;\n"
-		" and.b32 %%r7, %%r4, 31;\n"
-		" mul.wide.u32 %%rd6, %%r7, 16;\n"
-		" mul.wide.u32 %%rd7, %%r4, 8;\n"
-		" add.u64 %%rd3, %%rd3, %%rd7;\n"
-		" setp.eq.u32 %%q, %%r5, 0;\n"
-		" setp.lt.u32 %%p, %%r7, 9;\n"
-		" not.pred %%p3, %%q;\n"
-		" and.pred %%p3, %%p3, %%p;\n"
-		" mov.u32 %%r3, 0;\n"
-		" mov.u64 %%rd4, 0;\n"
-		" mov.u64 %%rd10, %%clock64;\n"
-		"loop:\n"
-		" mul.wide.u32 %%rd5, %%r3, 4096;\n"
-		" add.u64 %%rd5, %%rd1, %%rd5;\n"
-		" add.u64 %%rd8, %%rd5, %%rd6;\n"
-		" @%%q ld.global.v2.u64 {%%rd0, %%rd9}, [%%rd8];\n"
-		" @%%p3 ld.global.v2.u64 {%%rd10, %%rd11}, [%%rd8+512];\n"
-		/* The shared stores wait for the loads, and the barrier waits for the stores. */
-		" mul.wide.u32 %%rd7, %%r7, 16;\n"
-		" mov.u64 %%rd8, head;\n"
-		" add.u64 %%rd8, %%rd8, %%rd7;\n"
-		" @%%q st.shared.v2.u64 [%%rd8], {%%rd0, %%rd9};\n"
-		" mov.u64 %%rd8, tail;\n"
-		" add.u64 %%rd8, %%rd8, %%rd7;\n"
-		" @%%p3 st.shared.v2.u64 [%%rd8], {%%rd10, %%rd11};\n"
-		" bar.sync 0;\n"
-		" setp.eq.u32 %%p, %%r4, 0;\n"
-		" @%%p ld.shared.u64 %%rd0, [head];\n"
-		" @%%p cvt.u32.u64 %%r3, %%rd0;\n"
-		" @%%p st.shared.u32 [next_idx], %%r3;\n"
-		" bar.sync 0;\n"
-		" ld.shared.u32 %%r3, [next_idx];\n"
-		" @%%q add.u64 %%rd4, %%rd4, %%rd0;\n"
-		" @%%q add.u64 %%rd4, %%rd4, %%rd9;\n"
-		" @%%p3 add.u64 %%rd4, %%rd4, %%rd10;\n"
-		" @%%p3 add.u64 %%rd4, %%rd4, %%rd11;\n"
-		" sub.u32 %%r2, %%r2, 1;\n"
-		" setp.ne.u32 %%p, %%r2, 0;\n"
-		" @%%p bra loop;\n"
-		" mov.u64 %%rd11, %%clock64;\n"
-		" sub.u64 %%rd11, %%rd11, %%rd10;\n"
-		" setp.eq.u32 %%p, %%r4, 0;\n"
-		" @%%p st.global.u64 [%%rd2], %%rd11;\n"
-		" st.global.u64 [%%rd3], %%rd4;\n"
-		" ret;\n}\n");
+	char loads[ACCESS_CAP];
+	char uses[ACCESS_CAP];
+	unsigned int warps = one_warp ? 1U : page_grain_warps(grain);
+	int n;
+
+	loads[0] = '\0';
+	uses[0] = '\0';
+	emit_page_loads(loads, sizeof(loads), grain, one_warp, 1);
+	emit_page_use(uses, sizeof(uses), grain, one_warp, 1);
+	n = snprintf(ptx, ptx_size,
+		     ".version 8.3\n.target sm_80\n.address_size 64\n"
+		     ".visible .entry page_lat(.param .u64 base, .param .u32 steps,"
+		     " .param .u64 cycles, .param .u64 sink)\n{\n"
+		     " .reg .u64 %%rd<40>;\n .reg .u32 %%r<9>;\n"
+		     " .reg .pred %%p;\n .reg .pred %%q;\n .reg .pred %%p3;\n"
+		     " .shared .align 8 .u64 page_buf[512];\n"
+		     " .shared .align 4 .u32 next_idx;\n"
+		     " ld.param.u64 %%rd1, [base];\n"
+		     " ld.param.u32 %%r2, [steps];\n"
+		     " ld.param.u64 %%rd2, [cycles];\n"
+		     " ld.param.u64 %%rd3, [sink];\n"
+		     " mov.u32 %%r4, %%tid.x;\n"
+		     " shr.u32 %%r5, %%r4, 5;\n"
+		     " and.b32 %%r7, %%r4, 31;\n"
+		     " mul.wide.u32 %%rd6, %%r7, 16;\n"
+		     " mul.wide.u32 %%rd7, %%r4, 8;\n"
+		     " add.u64 %%rd3, %%rd3, %%rd7;\n"
+		     " mov.u32 %%r3, 0;\n"
+		     " mov.u64 %%rd0, 0;\n"
+		     " mov.u64 %%rd4, 0;\n"
+		     " mov.u64 %%rd10, %%clock64;\n"
+		     "loop:\n"
+		     " mul.wide.u32 %%rd5, %%r3, 4096;\n"
+		     " add.u64 %%rd5, %%rd1, %%rd5;\n"
+		     " add.u64 %%rd8, %%rd5, %%rd6;\n"
+		     "%s"
+		     "%s"
+		     " bar.sync 0;\n"
+		     " setp.eq.u32 %%p, %%r4, 0;\n"
+		     " @%%p ld.shared.u64 %%rd0, [page_buf];\n"
+		     " @%%p cvt.u32.u64 %%r3, %%rd0;\n"
+		     " @%%p st.shared.u32 [next_idx], %%r3;\n"
+		     " bar.sync 0;\n"
+		     " ld.shared.u32 %%r3, [next_idx];\n"
+		     " add.u64 %%rd4, %%rd4, %%rd0;\n"
+		     " sub.u32 %%r2, %%r2, 1;\n"
+		     " setp.ne.u32 %%p, %%r2, 0;\n"
+		     " @%%p bra loop;\n"
+		     " mov.u64 %%rd11, %%clock64;\n"
+		     " sub.u64 %%rd11, %%rd11, %%rd10;\n"
+		     " setp.eq.u32 %%p, %%r4, 0;\n"
+		     " @%%p st.global.u64 [%%rd2], %%rd11;\n"
+		     " st.global.u64 [%%rd3], %%rd4;\n"
+		     " ret;\n}\n",
+		     loads, uses);
 	finish_snprintf(n, ptx_size);
+	(void)warps;
 }
 
 static void fill_page_chase(void *buf, size_t bytes, int random)
@@ -1592,7 +1687,8 @@ static void fill_page_chase(void *buf, size_t bytes, int random)
 	cache_invalidate(buf, bytes);
 }
 
-static unsigned long long run_page_lat_w2(const char *ptx, unsigned int steps)
+static unsigned long long run_page_lat_kernel(const char *ptx, unsigned int steps,
+					     unsigned int threads)
 {
 	CUmodule module = load_ptx(ptx, PTX_OPT_IN_ORDER);
 	CUfunction fn;
@@ -1602,20 +1698,20 @@ static unsigned long long run_page_lat_w2(const char *ptx, unsigned int steps)
 	unsigned long long cycles = 0;
 	void *args[4];
 
-	ret = cuModuleGetFunction(&fn, module, "page_lat_w2");
+	ret = cuModuleGetFunction(&fn, module, "page_lat");
 	if (ret)
-		die_cu("page_lat_w2", ret);
+		die_cu("page_lat", ret);
 	ret = cuMemAlloc(&cycles_dev, sizeof(cycles));
 	if (ret)
 		die_cu("alloc cycles", ret);
-	ret = cuMemAlloc(&sink_dev, 2U * WARP_THREADS * sizeof(unsigned long long));
+	ret = cuMemAlloc(&sink_dev, threads * sizeof(unsigned long long));
 	if (ret)
 		die_cu("alloc sink", ret);
 	args[0] = &g_dev;
 	args[1] = &steps;
 	args[2] = &cycles_dev;
 	args[3] = &sink_dev;
-	launch(fn, 1, 2U * WARP_THREADS, args);
+	launch(fn, 1, threads, args);
 	ret = cuCtxSynchronize();
 	if (ret)
 		die_cu("sync", ret);
@@ -1628,35 +1724,23 @@ static unsigned long long run_page_lat_w2(const char *ptx, unsigned int steps)
 	return cycles;
 }
 
-static void run_page_lat(const char *method, size_t bytes, int random)
+static void run_page_lat(unsigned int grain, const char *method, size_t bytes, int random)
 {
 	char ptx[PTX_CAP];
 	unsigned int pages = (unsigned int)(bytes / PAGE_BYTES);
-	unsigned int stride = PAGE_BYTES;
+	unsigned int warps = strcmp(method, "w1") == 0 ? 1U : page_grain_warps(grain);
+	unsigned int threads = warps * WARP_THREADS;
 	unsigned int rep;
 	double ns[REPS];
-	int pair = strcmp(method, "w2") == 0;
 
 	fill_page_chase(g_host, bytes, random);
-	if (pair)
-		build_page_lat_w2_ptx(ptx, sizeof(ptx));
-	else
-		build_lat_rd_ptx(ptx, sizeof(ptx), PAGE_RECORD);
-
-	if (pair)
-		(void)run_page_lat_w2(ptx, pages);
-	else
-		(void)run_cycle_kernel(ptx, "lat_rd", WARP_THREADS, stride, pages);
-	for (rep = 0; rep < REPS; rep++) {
-		unsigned long long cycles = pair ?
-			run_page_lat_w2(ptx, pages) :
-			run_cycle_kernel(ptx, "lat_rd", WARP_THREADS, stride, pages);
-
-		ns[rep] = cycles_to_ns(cycles, pages);
-	}
-	printf("page_lat method=%s order=%s ns=%.2f steps=%u warps=%u\n",
-	       method, random ? "random" : "seq",
-	       median3(ns[0], ns[1], ns[2]), pages, pair ? 2U : 1U);
+	build_page_lat_ptx(ptx, sizeof(ptx), grain, strcmp(method, "w1") == 0);
+	(void)run_page_lat_kernel(ptx, pages, threads);
+	for (rep = 0; rep < REPS; rep++)
+		ns[rep] = cycles_to_ns(run_page_lat_kernel(ptx, pages, threads), pages);
+	printf("page_lat grain=%u method=%s order=%s ns=%.2f steps=%u warps=%u\n",
+	       grain, method, random ? "random" : "seq",
+	       median3(ns[0], ns[1], ns[2]), pages, warps);
 }
 
 static double time_page_bw(CUfunction fn, unsigned int blocks, unsigned int threads,
@@ -1685,15 +1769,15 @@ static double time_page_bw(CUfunction fn, unsigned int blocks, unsigned int thre
 	return (double)ms;
 }
 
-static void run_page_bw(const char *method, size_t bytes)
+static void run_page_bw(unsigned int grain, const char *method, size_t bytes)
 {
 	char ptx[PTX_CAP];
-	int pair = strcmp(method, "w2") == 0;
+	int one_warp = strcmp(method, "w1") == 0;
+	unsigned int page_warps = one_warp ? 1U : page_grain_warps(grain);
 	unsigned int pages = (unsigned int)(bytes / PAGE_BYTES);
-	unsigned int groups = pair ? PAGE_BW_WARPS / 2U : PAGE_BW_WARPS;
-	unsigned int threads = pair ? 64U : 256U;
-	unsigned int warps_per_block = threads / WARP_THREADS;
-	unsigned int blocks = PAGE_BW_WARPS / warps_per_block;
+	unsigned int groups = PAGE_BW_WARPS / page_warps;
+	unsigned int threads = page_warps * WARP_THREADS;
+	unsigned int blocks = groups;
 	unsigned int rep;
 	double mbps[REPS];
 	double line[REPS];
@@ -1704,12 +1788,15 @@ static void run_page_bw(const char *method, size_t bytes)
 	CUevent stop;
 	CUresult ret;
 	void *args[4];
-	double payload = (double)pages * PAGE_RECORD * PAGE_BW_PASSES;
-	double lines = (double)pages * 768.0 * PAGE_BW_PASSES;
+	double payload = (double)pages * grain * PAGE_BW_PASSES;
+	double lines = (double)pages * page_line_bytes(grain) * PAGE_BW_PASSES;
 
+	/* One page group per block keeps the warps of a page together. */
+	if (threads > 1024U)
+		die("page warp group exceeds one block");
 	memset(g_host, 0, bytes);
 	cache_invalidate(g_host, bytes);
-	build_page_bw_ptx(ptx, sizeof(ptx), pair);
+	build_page_bw_ptx(ptx, sizeof(ptx), grain, one_warp);
 	module = load_ptx(ptx, PTX_OPT_DEFAULT);
 	ret = cuModuleGetFunction(&fn, module, "page_bw");
 	if (ret)
@@ -1735,8 +1822,8 @@ static void run_page_bw(const char *method, size_t bytes)
 		mbps[rep] = payload / 1e3 / ms;
 		line[rep] = lines / 1e3 / ms;
 	}
-	printf("page_bw method=%s warps=%u pages=%u MBps=%.2f line_MBps=%.2f\n",
-	       method, PAGE_BW_WARPS, pages,
+	printf("page_bw grain=%u method=%s warps=%u page_warps=%u pages=%u MBps=%.2f line_MBps=%.2f\n",
+	       grain, method, PAGE_BW_WARPS, page_warps, pages,
 	       median3(mbps[0], mbps[1], mbps[2]),
 	       median3(line[0], line[1], line[2]));
 
@@ -1748,14 +1835,22 @@ static void run_page_bw(const char *method, size_t bytes)
 
 static void run_page(size_t bytes)
 {
-	printf("page region_bytes=%zu pages=%u record=%u warps=%u\n",
-	       bytes, (unsigned int)(bytes / PAGE_BYTES), PAGE_RECORD, PAGE_BW_WARPS);
-	run_page_lat("w1", bytes, 1);
-	run_page_lat("w1", bytes, 0);
-	run_page_lat("w2", bytes, 1);
-	run_page_lat("w2", bytes, 0);
-	run_page_bw("w1", bytes);
-	run_page_bw("w2", bytes);
+	unsigned int i;
+
+	printf("page region_bytes=%zu pages=%u warps=%u\n",
+	       bytes, (unsigned int)(bytes / PAGE_BYTES), PAGE_BW_WARPS);
+	for (i = 0; i < sizeof(k_page_grains) / sizeof(k_page_grains[0]); i++) {
+		unsigned int grain = k_page_grains[i];
+
+		run_page_lat(grain, "w1", bytes, 1);
+		run_page_lat(grain, "w1", bytes, 0);
+		run_page_bw(grain, "w1", bytes);
+		if (page_grain_warps(grain) > 1U) {
+			run_page_lat(grain, "w2", bytes, 1);
+			run_page_lat(grain, "w2", bytes, 0);
+			run_page_bw(grain, "w2", bytes);
+		}
+	}
 }
 
 static void run_all(void)
@@ -1798,11 +1893,11 @@ static void dump_ptx(unsigned int grain)
 	}
 	build_scatter_ptx(ptx, sizeof(ptx));
 	fputs(ptx, stdout);
-	build_page_bw_ptx(ptx, sizeof(ptx), 0);
+	build_page_bw_ptx(ptx, sizeof(ptx), 4096, 1);
 	fputs(ptx, stdout);
-	build_page_bw_ptx(ptx, sizeof(ptx), 1);
+	build_page_bw_ptx(ptx, sizeof(ptx), 4096, 0);
 	fputs(ptx, stdout);
-	build_page_lat_w2_ptx(ptx, sizeof(ptx));
+	build_page_lat_ptx(ptx, sizeof(ptx), 4096, 0);
 	fputs(ptx, stdout);
 }
 

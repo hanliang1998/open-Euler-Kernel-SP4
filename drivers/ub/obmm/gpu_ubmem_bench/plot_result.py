@@ -48,10 +48,11 @@ SCATTER = re.compile(
     r"MBps=([0-9.]+) ns_per_record=([0-9.]+) bad_bytes=\d+$"
 )
 PAGE_LAT = re.compile(
-    r"^page_lat method=(\w+) order=(\w+) ns=([0-9.]+) steps=\d+ warps=\d+$"
+    r"^page_lat (?:grain=(\d+) )?method=(\w+) order=(\w+) ns=([0-9.]+) steps=\d+ warps=(\d+)$"
 )
 PAGE_BW = re.compile(
-    r"^page_bw method=(\w+) warps=\d+ pages=\d+ MBps=([0-9.]+) line_MBps=([0-9.]+)$"
+    r"^page_bw (?:grain=(\d+) )?method=(\w+) warps=\d+ (?:page_warps=\d+ )?pages=\d+ "
+    r"MBps=([0-9.]+) line_MBps=([0-9.]+)$"
 )
 BW = re.compile(
     r"^bw op=(\w+) grain=(\d+) gpu_ops=(\d+) stride=(\d+) MBps=([0-9.]+)$"
@@ -210,51 +211,69 @@ def draw_scatter(plt, run_name, path, out_path):
     return True
 
 
-def draw_page_lat(plt, run_name, path, out_path, order):
-    names = {"w1": "One warp, two loads", "w2": "Two warps, one load each"}
-    rows = []
-    for match in filter(None, map(PAGE_LAT.match, data_lines(path))):
-        if match.group(2) == order:
-            rows.append((names.get(match.group(1), match.group(1)), float(match.group(3))))
-    if not rows:
+def page_series(path, order, value_index, grain_index, method_index, order_index=None):
+    series = {}
+    grains = set()
+    for match in filter(None, map(
+            PAGE_LAT.match if order_index is not None else PAGE_BW.match, data_lines(path))):
+        if order_index is not None and match.group(order_index) != order:
+            continue
+        grain = int(match.group(grain_index) or 656)
+        method = match.group(method_index)
+        grains.add(grain)
+        series.setdefault(method, []).append((grain, float(match.group(value_index))))
+    return series, sorted(grains)
+
+
+def draw_page_curve(plt, run_name, path, out_path, order, latency):
+    if latency:
+        series, grains = page_series(path, order, 4, 1, 2, 3)
+        ylabel = "Latency per page (ns)"
+        title = f"4K page chase ({order})  run {run_name}"
+    else:
+        series, grains = page_series(path, None, 3, 1, 2)
+        ylabel = "Bandwidth (GB/s, payload)"
+        title = f"4K page bandwidth, 6912 warps  run {run_name}"
+        series = {name: [(g, v / 1000) for g, v in points] for name, points in series.items()}
+    if not series:
         return False
-    fig, ax = plt.subplots(figsize=(6.4, 4.8))
-    bars = ax.bar([name for name, _ in rows], [ns for _, ns in rows], width=0.55)
-    ax.bar_label(bars, fmt="%.1f", padding=3)
-    ax.margins(y=0.12)
-    ax.set_ylabel("Latency per page (ns)")
-    ax.set_title(f"4K page chase, first 656B ({order})  run {run_name}")
-    ax.grid(True, axis="y", linestyle="--", linewidth=0.5, alpha=0.7)
-    ax.set_axisbelow(True)
+    names = {
+        "w1": "One warp",
+        "w2": "One warp per 512B",
+    }
+    fig, ax = plt.subplots(figsize=(11, 5.6))
+    positions = {grain: index for index, grain in enumerate(grains)}
+    plotted = {}
+    for method, points in series.items():
+        points = sorted(points)
+        plotted[names.get(method, method)] = points
+        ax.plot([positions[g] for g, _ in points], [v for _, v in points],
+                marker="o", linewidth=1.6, label=names.get(method, method))
+    if latency:
+        ax.set_yscale("log")
+    label_points(ax, plotted, positions)
+    ax.margins(x=0.05, y=0.12)
+    ax.set_xticks(range(len(grains)))
+    ax.set_xticklabels([str(g) for g in grains])
+    ax.set_xlabel("Bytes read at the start of each 4K page")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.7)
+    if len(plotted) > 1:
+        ax.legend(loc="best")
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=140)
     plt.close(fig)
     return True
+
+
+def draw_page_lat(plt, run_name, path, out_path, order):
+    return draw_page_curve(plt, run_name, path, out_path, order, True)
 
 
 def draw_page_bw(plt, run_name, path, out_path):
-    names = {"w1": "One warp, two loads", "w2": "Two warps, one load each"}
-    rows = [match.groups() for match in map(PAGE_BW.match, data_lines(path)) if match]
-    if not rows:
-        return False
-    fig, ax = plt.subplots(figsize=(6.4, 4.8))
-    bars = ax.bar(
-        [names.get(method, method) for method, _, _ in rows],
-        [float(mbps) / 1000 for _, mbps, _ in rows],
-        width=0.55,
-    )
-    ax.bar_label(bars, fmt="%.2f", padding=3)
-    ax.margins(y=0.12)
-    ax.set_ylabel("Bandwidth (GB/s, 656B payload)")
-    ax.set_title(f"4K page bandwidth, 6912 warps  run {run_name}")
-    ax.grid(True, axis="y", linestyle="--", linewidth=0.5, alpha=0.7)
-    ax.set_axisbelow(True)
-    fig.tight_layout()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, dpi=140)
-    plt.close(fig)
-    return True
+    return draw_page_curve(plt, run_name, path, out_path, None, False)
 
 
 def ylabel_for(kind):

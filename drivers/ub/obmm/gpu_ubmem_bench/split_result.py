@@ -41,8 +41,8 @@ PATTERNS = (
     ("traverse", re.compile(r"^traverse grain=")),
     ("bw", re.compile(r"^bw op=(?:rd|wr|rdwr) max_MBps=")),
     ("scatter", re.compile(r"^scatter op=(?:h2d|d2h) ")),
-    ("page_lat", re.compile(r"^page_lat method=")),
-    ("page_bw", re.compile(r"^page_bw method=")),
+    ("page_lat", re.compile(r"^page_lat ")),
+    ("page_bw", re.compile(r"^page_bw ")),
     ("bw_grain", re.compile(r"^bw op=(rd|wr|rdwr|frd|fwr|frdwr) grain=")),
 )
 

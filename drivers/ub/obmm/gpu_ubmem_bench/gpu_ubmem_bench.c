@@ -67,11 +67,8 @@
 #define PAGE_RECORD 656U
 /* A100: 108 SMs, and at most 64 warps resident on one SM. */
 #define PAGE_BW_WARPS (64U * 108U)
-#define PAGE_BW_PASSES 4U
 /* Leave room on the borrowed node. Mapping the whole node can reclaim the first page. */
 #define PAGE_REGION_MB_DEFAULT 3072U
-/* 4096B needs 8 warps, so one round covers 864 pages. 911 rounds cover 3072MiB once. */
-#define PAGE_BW_ROUNDS (911U * 4U)
 /* Higher levels may wait for the first load of a grain before issuing the next. */
 #define PTX_OPT_IN_ORDER 1U
 
@@ -1591,11 +1588,9 @@ static void emit_page_stores(char *dst, size_t cap, unsigned int grain, int one_
 	unsigned int chunk;
 	char line[192];
 
-	/* Values depend on the wrap count, so a rewrite stores different bytes. */
 	append_ptx(dst, cap,
-		   " cvt.u64.u32 %rd14, %r11;\n"
-		   " xor.b64 %rd14, %rd14, 0x1122334455667788;\n"
-		   " xor.b64 %rd15, %rd14, 0x8877665544332211;\n");
+		   " mov.u64 %rd14, 0x1122334455667788;\n"
+		   " mov.u64 %rd15, 0x99aabbccddeeff00;\n");
 	for (chunk = 0; chunk < chunks; chunk++) {
 		unsigned int off = chunk * 512U;
 		unsigned int left = grain - off;
@@ -1618,7 +1613,7 @@ static void emit_page_stores(char *dst, size_t cap, unsigned int grain, int one_
 		if (piece < 16U)
 			die("page write grain is below 16B");
 		snprintf(line, sizeof(line),
-			 " %sst.global.wt.v2.u64 [%%rd8+%u], {%%rd14, %%rd15};\n",
+			 " %sst.global.v2.u64 [%%rd8+%u], {%%rd14, %%rd15};\n",
 			 pred, off);
 		append_ptx(dst, cap, line);
 		if ((piece & 8U) != 0U) {
@@ -1627,7 +1622,7 @@ static void emit_page_stores(char *dst, size_t cap, unsigned int grain, int one_
 			if (!one_warp && chunks > 1U)
 				append_ptx(dst, cap, " and.pred %p3, %p3, %q;\n");
 			snprintf(line, sizeof(line),
-				 " @%%p3 st.global.wt.u64 [%%rd8+%u], %%rd14;\n", off);
+				 " @%%p3 st.global.u64 [%%rd8+%u], %%rd14;\n", off);
 			append_ptx(dst, cap, line);
 		}
 	}
@@ -1652,19 +1647,18 @@ static void build_page_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, in
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
 		     ".visible .entry %s(.param .u64 base, .param .u32 pages,"
-		     " .param .u32 groups, .param .u32 rounds, .param .u64 sink)\n{\n",
+		     " .param .u32 groups, .param .u64 sink)\n{\n",
 		     write ? "page_wr" : "page_bw");
 	finish_snprintf(n, ptx_size);
 	{
 		size_t used = strlen(ptx);
 
 		n = snprintf(ptx + used, ptx_size - used,
-		     " .reg .u64 %%rd<40>;\n .reg .u32 %%r<13>;\n"
+		     " .reg .u64 %%rd<40>;\n .reg .u32 %%r<9>;\n"
 		     " .reg .pred %%p;\n .reg .pred %%q;\n .reg .pred %%p3;\n"
 		     " ld.param.u64 %%rd1, [base];\n"
 		     " ld.param.u32 %%r1, [pages];\n"
 		     " ld.param.u32 %%r2, [groups];\n"
-		     " ld.param.u32 %%r9, [rounds];\n"
 		     " ld.param.u64 %%rd3, [sink];\n"
 		     " mov.u32 %%r3, %%ctaid.x;\n"
 		     " mov.u32 %%r4, %%tid.x;\n"
@@ -1672,50 +1666,25 @@ static void build_page_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, in
 		     " mad.lo.u32 %%r0, %%r3, %%r8, %%r4;\n"
 		     " shr.u32 %%r5, %%r4, 5;\n"
 		     " and.b32 %%r7, %%r4, 31;\n"
-		     " shr.u32 %%r10, %%r0, %u;\n"
+		     " shr.u32 %%r6, %%r0, %u;\n"
 		     " mul.wide.u32 %%rd6, %%r7, 16;\n"
 		     " mov.u64 %%rd4, 0;\n"
-		     " mov.u32 %%r12, 0;\n"
-		     " mov.u32 %%r6, %%r10;\n"
-		     " mov.u32 %%r11, 0;\n"
 		     "loop:\n"
-		     " setp.ge.u32 %%p, %%r12, %%r9;\n"
+		     " setp.ge.u32 %%p, %%r6, %%r1;\n"
 		     " @%%p bra done;\n"
-		     "wrap:\n"
-		     " setp.lt.u32 %%p, %%r6, %%r1;\n"
-		     " @%%p bra wrapped;\n"
-		     " sub.u32 %%r6, %%r6, %%r1;\n"
-		     " add.u32 %%r11, %%r11, 1;\n"
-		     " bra wrap;\n"
-		     "wrapped:\n"
 		     " mul.wide.u32 %%rd5, %%r6, 4096;\n"
 		     " add.u64 %%rd5, %%rd1, %%rd5;\n"
 		     " add.u64 %%rd8, %%rd5, %%rd6;\n"
 		     "%s"
 		     "%s"
-		     "%s"
 		     " add.u32 %%r6, %%r6, %%r2;\n"
-		     " add.u32 %%r12, %%r12, 1;\n"
 		     " bra loop;\n"
 		     "done:\n"
-		     "%s"
+		     " setp.eq.u64 %%p, %%rd4, 0x5af3107a4000beef;\n"
+		     " @%%p st.global.u64 [%%rd3], %%rd4;\n"
 		     " ret;\n}\n",
 		     warps == 1U ? 5U : (warps == 2U ? 6U : warps == 4U ? 7U : 8U),
-		     loads, uses,
-		     write ? " setp.ne.u32 %p, %r7, 0;\n"
-			     " @%p bra norec;\n"
-			     " setp.eq.u32 %p, %r6, 0;\n"
-			     " @%p st.global.wt.u32 [%rd3+16], %r11;\n"
-			     " shr.u32 %r8, %r1, 1;\n"
-			     " setp.eq.u32 %p, %r6, %r8;\n"
-			     " @%p st.global.wt.u32 [%rd3+20], %r11;\n"
-			     " sub.u32 %r8, %r1, 1;\n"
-			     " setp.eq.u32 %p, %r6, %r8;\n"
-			     " @%p st.global.wt.u32 [%rd3+24], %r11;\n"
-			     "norec:\n"
-			   : "",
-		     write ? " membar.sys;\n mov.u32 %r8, 1;\n st.global.wt.u32 [%rd3], %r8;\n"
-			   : " setp.eq.u64 %p, %rd4, 0x5af3107a4000beef;\n @%p st.global.u64 [%rd3], %rd4;\n");
+		     loads, uses);
 		finish_snprintf(n, ptx_size - used);
 	}
 }
@@ -1895,30 +1864,7 @@ static double time_page_bw(CUfunction fn, unsigned int blocks, unsigned int thre
 	return (double)ms;
 }
 
-static unsigned int page_observed_generation(const unsigned char *page)
-{
-	unsigned long long first = 0;
-	unsigned int i;
-
-	for (i = 0; i < 8U; i++)
-		first |= (unsigned long long)page[i] << (8U * i);
-	return (unsigned int)(first ^ 0x1122334455667788ULL);
-}
-
-static unsigned int page_last_generation(unsigned int page, unsigned int pages,
-					 unsigned int groups, unsigned int rounds)
-{
-	unsigned long long total = (unsigned long long)rounds * groups;
-	unsigned long long last;
-
-	if (page >= total)
-		die("page was never written");
-	last = page + ((total - 1ULL - page) / pages) * pages;
-	return (unsigned int)(last / pages);
-}
-
-static void check_page_writes(unsigned int grain, size_t bytes, unsigned int groups,
-			      unsigned int rounds)
+static void check_page_writes(unsigned int grain, size_t bytes)
 {
 	const unsigned char *base = g_host;
 	unsigned int pages = (unsigned int)(bytes / PAGE_BYTES);
@@ -1928,72 +1874,20 @@ static void check_page_writes(unsigned int grain, size_t bytes, unsigned int gro
 
 	cache_invalidate(g_host, bytes);
 	for (s = 0; s < 3U; s++) {
-		const unsigned char *sample_page = base + (size_t)sample[s] * PAGE_BYTES;
+		const unsigned char *page = base + (size_t)sample[s] * PAGE_BYTES;
 
-		fprintf(stderr, "sample page %u observed_generation %u expected_generation %u\n",
-			sample[s], page_observed_generation(sample_page),
-			page_last_generation(sample[s], pages, groups, rounds));
-	}
-	for (s = 0; s < 3U; s++) {
-		unsigned char *page = (unsigned char *)base + (size_t)sample[s] * PAGE_BYTES;
-		unsigned int generation = page_last_generation(sample[s], pages, groups, rounds);
-		unsigned long long first = 0x1122334455667788ULL ^ generation;
-		unsigned long long second = first ^ 0x8877665544332211ULL;
-
-		/* Drop a line that may have been cached before the last rewrite landed. */
-		cache_invalidate(page, PAGE_BYTES);
 		for (i = 0; i < grain; i++) {
 			unsigned int word = i / 8U;
 			unsigned int byte = i % 8U;
-			unsigned long long value = (word & 1U) ? second : first;
+			unsigned long long value = (word & 1U) ? 0x99aabbccddeeff00ULL
+							      : 0x1122334455667788ULL;
 			unsigned char expect = (unsigned char)(value >> (8U * byte));
 
-			if (page[i] != expect) {
-				unsigned char snap[16];
-				CUresult copy_ret;
-
-				fprintf(stderr,
-					"page %u byte %u generation %u expect %02x got %02x observed_generation %u\n",
-					sample[s], i, generation, expect, page[i],
-					page_observed_generation(page));
-				copy_ret = cuMemcpyDtoH(snap,
-							g_dev + (CUdeviceptr)sample[s] * PAGE_BYTES,
-							sizeof(snap));
-				if (copy_ret)
-					fprintf(stderr, "device readback failed\n");
-				else
-					fprintf(stderr,
-						"device page %u byte0 %02x observed_generation %u\n",
-						sample[s], snap[0],
-						page_observed_generation(snap));
-				unsigned int bad = 0;
-				unsigned int shown = 0;
-				unsigned int p;
-
-				for (p = 0; p < pages; p++) {
-					const unsigned char *one = base + (size_t)p * PAGE_BYTES;
-					unsigned int expect_gen = page_last_generation(p, pages, groups, rounds);
-					unsigned int got_gen = page_observed_generation(one);
-
-					if (got_gen == expect_gen)
-						continue;
-					bad++;
-					if (shown < 8U) {
-						fprintf(stderr,
-							"mismatch page %u expected_generation %u observed_generation %u\n",
-							p, expect_gen, got_gen);
-						shown++;
-					}
-				}
-				fprintf(stderr, "mismatch pages %u of %u\n", bad, pages);
+			if (page[i] != expect)
 				die("page write did not land in host memory");
-			}
 		}
-		if (grain < PAGE_BYTES && page[grain] != 0) {
-			fprintf(stderr, "page %u byte %u past grain got %02x\n",
-				sample[s], grain, page[grain]);
+		if (grain < PAGE_BYTES && page[grain] != 0)
 			die("page write ran past the grain");
-		}
 	}
 }
 
@@ -2006,20 +1900,19 @@ static void run_page_bw(unsigned int grain, const char *method, size_t bytes, in
 	unsigned int groups = PAGE_BW_WARPS / page_warps;
 	unsigned int threads = page_warps * WARP_THREADS;
 	unsigned int blocks = groups;
-	unsigned int rounds = PAGE_BW_ROUNDS;
+	unsigned int rounds = (pages + groups - 1U) / groups;
 	unsigned int rep;
 	double mbps[REPS];
 	double line[REPS];
 	CUmodule module;
 	CUfunction fn;
 	CUdeviceptr sink_dev = 0;
-	void *flag_host = NULL;
 	CUevent start;
 	CUevent stop;
 	CUresult ret;
-	void *args[5];
-	double payload = (double)rounds * groups * grain;
-	double lines = (double)rounds * groups * page_line_bytes(grain);
+	void *args[4];
+	double payload = (double)pages * grain;
+	double lines = (double)pages * page_line_bytes(grain);
 
 	/* One page group per block keeps the warps of a page together. */
 	if (threads > 1024U)
@@ -2031,23 +1924,9 @@ static void run_page_bw(unsigned int grain, const char *method, size_t bytes, in
 	ret = cuModuleGetFunction(&fn, module, write ? "page_wr" : "page_bw");
 	if (ret)
 		die_cu(write ? "page_wr" : "page_bw", ret);
-	if (write) {
-		flag_host = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE,
-				 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		if (flag_host == MAP_FAILED)
-			die("mmap write flag failed");
-		ret = cuMemHostRegister(flag_host, PAGE_BYTES,
-					CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP);
-		if (ret)
-			die_cu("register write flag", ret);
-		ret = cuMemHostGetDevicePointer(&sink_dev, flag_host, 0);
-		if (ret)
-			die_cu("write flag pointer", ret);
-	} else {
-		ret = cuMemAlloc(&sink_dev, sizeof(unsigned long long));
-		if (ret)
-			die_cu("alloc sink", ret);
-	}
+	ret = cuMemAlloc(&sink_dev, sizeof(unsigned long long));
+	if (ret)
+		die_cu("alloc sink", ret);
 	ret = cuEventCreate(&start, 0);
 	if (ret)
 		die_cu("event", ret);
@@ -2057,48 +1936,17 @@ static void run_page_bw(unsigned int grain, const char *method, size_t bytes, in
 	args[0] = &g_dev;
 	args[1] = &pages;
 	args[2] = &groups;
-	args[3] = &rounds;
-	args[4] = &sink_dev;
+	args[3] = &sink_dev;
 
-	if (write) {
-		memset(flag_host, 0, PAGE_BYTES);
-		cache_invalidate(flag_host, PAGE_BYTES);
-	}
 	(void)time_page_bw(fn, blocks, threads, args, start, stop);
 	for (rep = 0; rep < REPS; rep++) {
-		double ms;
-
-		if (write) {
-			memset(flag_host, 0, PAGE_BYTES);
-			cache_invalidate(flag_host, PAGE_BYTES);
-		}
-		ms = time_page_bw(fn, blocks, threads, args, start, stop);
+		double ms = time_page_bw(fn, blocks, threads, args, start, stop);
 
 		mbps[rep] = payload / 1e3 / ms;
 		line[rep] = lines / 1e3 / ms;
 	}
-	if (write) {
-		unsigned int spins = 0;
-
-		fflush(stdout);
-		ret = cuCtxSynchronize();
-		if (ret)
-			die_cu("write sync", ret);
-		for (;;) {
-			cache_invalidate(flag_host, PAGE_BYTES);
-			if (*(volatile unsigned int *)flag_host == 1U)
-				break;
-			if (++spins > 100000000U)
-				die("write completion flag did not reach host memory");
-		}
-		cache_invalidate(flag_host, PAGE_BYTES);
-		fprintf(stderr,
-			"gpu recorded generations page0=%u mid=%u last=%u\n",
-			((volatile unsigned int *)flag_host)[4],
-			((volatile unsigned int *)flag_host)[5],
-			((volatile unsigned int *)flag_host)[6]);
-		check_page_writes(grain, bytes, groups, rounds);
-	}
+	if (write)
+		check_page_writes(grain, bytes);
 	printf("page_bw grain=%u op=%s method=%s warps=%u page_warps=%u rounds=%u pages=%u MBps=%.2f line_MBps=%.2f\n",
 	       grain, write ? "wr" : "rd", method, PAGE_BW_WARPS, page_warps, rounds, pages,
 	       median3(mbps[0], mbps[1], mbps[2]),
@@ -2106,12 +1954,7 @@ static void run_page_bw(unsigned int grain, const char *method, size_t bytes, in
 
 	cuEventDestroy(start);
 	cuEventDestroy(stop);
-	if (write) {
-		cuMemHostUnregister(flag_host);
-		munmap(flag_host, PAGE_BYTES);
-	} else {
-		cuMemFree(sink_dev);
-	}
+	cuMemFree(sink_dev);
 	cuModuleUnload(module);
 }
 

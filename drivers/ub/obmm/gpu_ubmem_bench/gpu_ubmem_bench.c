@@ -1698,11 +1698,11 @@ static void build_page_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, in
 		     " bra loop;\n"
 		     "done:\n"
 		     "%s"
-		     " setp.eq.u64 %%p, %%rd4, 0x5af3107a4000beef;\n"
-		     " @%%p st.global.u64 [%%rd3], %%rd4;\n"
 		     " ret;\n}\n",
 		     warps == 1U ? 5U : (warps == 2U ? 6U : warps == 4U ? 7U : 8U),
-		     loads, uses, write ? " membar.sys;\n" : "");
+		     loads, uses,
+		     write ? " membar.sys;\n mov.u32 %r8, 1;\n st.global.u32 [%rd3], %r8;\n"
+			   : " setp.eq.u64 %p, %rd4, 0x5af3107a4000beef;\n @%p st.global.u64 [%rd3], %rd4;\n");
 		finish_snprintf(n, ptx_size - used);
 	}
 }
@@ -1912,13 +1912,14 @@ static void check_page_writes(unsigned int grain, size_t bytes, unsigned int gro
 	unsigned int s;
 	unsigned int i;
 
-	cache_invalidate(g_host, bytes);
 	for (s = 0; s < 3U; s++) {
-		const unsigned char *page = base + (size_t)sample[s] * PAGE_BYTES;
+		unsigned char *page = (unsigned char *)base + (size_t)sample[s] * PAGE_BYTES;
 		unsigned int generation = page_last_generation(sample[s], pages, groups, rounds);
 		unsigned long long first = 0x1122334455667788ULL ^ generation;
 		unsigned long long second = first ^ 0x8877665544332211ULL;
 
+		/* Drop a line that may have been cached before the last rewrite landed. */
+		cache_invalidate(page, PAGE_BYTES);
 		for (i = 0; i < grain; i++) {
 			unsigned int word = i / 8U;
 			unsigned int byte = i % 8U;
@@ -1927,8 +1928,9 @@ static void check_page_writes(unsigned int grain, size_t bytes, unsigned int gro
 
 			if (page[i] != expect) {
 				fprintf(stderr,
-					"page %u byte %u generation %u expect %02x got %02x\n",
-					sample[s], i, generation, expect, page[i]);
+					"page %u byte %u generation %u expect %02x got %02x observed_generation %u\n",
+					sample[s], i, generation, expect, page[i],
+					(unsigned int)(page[0] ^ 0x88U));
 				die("page write did not land in host memory");
 			}
 		}
@@ -1956,6 +1958,7 @@ static void run_page_bw(unsigned int grain, const char *method, size_t bytes, in
 	CUmodule module;
 	CUfunction fn;
 	CUdeviceptr sink_dev = 0;
+	void *flag_host = NULL;
 	CUevent start;
 	CUevent stop;
 	CUresult ret;
@@ -1973,9 +1976,23 @@ static void run_page_bw(unsigned int grain, const char *method, size_t bytes, in
 	ret = cuModuleGetFunction(&fn, module, write ? "page_wr" : "page_bw");
 	if (ret)
 		die_cu(write ? "page_wr" : "page_bw", ret);
-	ret = cuMemAlloc(&sink_dev, sizeof(unsigned long long));
-	if (ret)
-		die_cu("alloc sink", ret);
+	if (write) {
+		flag_host = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE,
+				 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (flag_host == MAP_FAILED)
+			die("mmap write flag failed");
+		ret = cuMemHostRegister(flag_host, PAGE_BYTES,
+					CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP);
+		if (ret)
+			die_cu("register write flag", ret);
+		ret = cuMemHostGetDevicePointer(&sink_dev, flag_host, 0);
+		if (ret)
+			die_cu("write flag pointer", ret);
+	} else {
+		ret = cuMemAlloc(&sink_dev, sizeof(unsigned long long));
+		if (ret)
+			die_cu("alloc sink", ret);
+	}
 	ret = cuEventCreate(&start, 0);
 	if (ret)
 		die_cu("event", ret);
@@ -1988,15 +2005,37 @@ static void run_page_bw(unsigned int grain, const char *method, size_t bytes, in
 	args[3] = &rounds;
 	args[4] = &sink_dev;
 
+	if (write) {
+		*(volatile unsigned int *)flag_host = 0;
+		cache_invalidate(flag_host, PAGE_BYTES);
+	}
 	(void)time_page_bw(fn, blocks, threads, args, start, stop);
 	for (rep = 0; rep < REPS; rep++) {
-		double ms = time_page_bw(fn, blocks, threads, args, start, stop);
+		double ms;
+
+		if (write) {
+			*(volatile unsigned int *)flag_host = 0;
+			cache_invalidate(flag_host, PAGE_BYTES);
+		}
+		ms = time_page_bw(fn, blocks, threads, args, start, stop);
 
 		mbps[rep] = payload / 1e3 / ms;
 		line[rep] = lines / 1e3 / ms;
 	}
 	if (write) {
+		unsigned int spins = 0;
+
 		fflush(stdout);
+		ret = cuCtxSynchronize();
+		if (ret)
+			die_cu("write sync", ret);
+		for (;;) {
+			cache_invalidate(flag_host, PAGE_BYTES);
+			if (*(volatile unsigned int *)flag_host == 1U)
+				break;
+			if (++spins > 100000000U)
+				die("write completion flag did not reach host memory");
+		}
 		check_page_writes(grain, bytes, groups, rounds);
 	}
 	printf("page_bw grain=%u op=%s method=%s warps=%u page_warps=%u rounds=%u pages=%u MBps=%.2f line_MBps=%.2f\n",
@@ -2006,7 +2045,12 @@ static void run_page_bw(unsigned int grain, const char *method, size_t bytes, in
 
 	cuEventDestroy(start);
 	cuEventDestroy(stop);
-	cuMemFree(sink_dev);
+	if (write) {
+		cuMemHostUnregister(flag_host);
+		munmap(flag_host, PAGE_BYTES);
+	} else {
+		cuMemFree(sink_dev);
+	}
 	cuModuleUnload(module);
 }
 

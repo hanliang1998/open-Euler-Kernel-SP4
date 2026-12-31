@@ -100,8 +100,8 @@ scatter op=h2d max_MBps=<最高带宽> warps=<对应的 warp 数>
 带宽每次都让 6912 个 warp 同时访问。粒度大于 512B 时，一页由多个 warp 合在一起访问，每个 warp 最多访问 512B。一轮里每个 warp 访问一次，所有粒度都跑 **3644** 轮。这个轮数是 4K 粒度把 3072MiB 铺满一遍所需的 911 轮，再重复 4 遍。铺满后从第 0 页重新开始。写带宽每一遍写入的数据都不同。计时用 CUDA event，先预热，再取 3 次中位数。
 
 ```text
-page_bw grain=<粒度> op=rd method=w1 warps=6912 page_warps=<每页 warp 数> pages=<页数> MBps=<有效数据> line_MBps=<按缓存行>
-page_bw grain=<粒度> op=wr method=w1 warps=6912 page_warps=<每页 warp 数> pages=<页数> MBps=<有效数据> line_MBps=<按缓存行>
+page_bw grain=<粒度> op=rd method=wave warps=6912 page_warps=<每页 warp 数> rounds=3644 pages=<页数> MBps=<有效数据> line_MBps=<按缓存行>
+page_bw grain=<粒度> op=wr method=wave warps=6912 page_warps=<每页 warp 数> rounds=3644 pages=<页数> MBps=<有效数据> line_MBps=<按缓存行>
 ```
 
 写带宽的地址和粒度与读相同，只是把读换成写。写完后程序抽查几页，确认数据已经落到主机内存，并且没有写到这一段之外。没有写时延测试。

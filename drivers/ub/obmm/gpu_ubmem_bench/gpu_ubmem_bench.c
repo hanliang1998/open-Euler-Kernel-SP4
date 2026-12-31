@@ -1676,18 +1676,24 @@ static void build_page_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, in
 		     " mul.wide.u32 %%rd6, %%r7, 16;\n"
 		     " mov.u64 %%rd4, 0;\n"
 		     " mov.u32 %%r12, 0;\n"
+		     " mov.u32 %%r6, %%r10;\n"
+		     " mov.u32 %%r11, 0;\n"
 		     "loop:\n"
 		     " setp.ge.u32 %%p, %%r12, %%r9;\n"
 		     " @%%p bra done;\n"
-		     " mul.lo.u32 %%r6, %%r12, %%r2;\n"
-		     " add.u32 %%r6, %%r6, %%r10;\n"
-		     " div.u32 %%r11, %%r6, %%r1;\n"
-		     " rem.u32 %%r6, %%r6, %%r1;\n"
+		     "wrap:\n"
+		     " setp.lt.u32 %%p, %%r6, %%r1;\n"
+		     " @%%p bra wrapped;\n"
+		     " sub.u32 %%r6, %%r6, %%r1;\n"
+		     " add.u32 %%r11, %%r11, 1;\n"
+		     " bra wrap;\n"
+		     "wrapped:\n"
 		     " mul.wide.u32 %%rd5, %%r6, 4096;\n"
 		     " add.u64 %%rd5, %%rd1, %%rd5;\n"
 		     " add.u64 %%rd8, %%rd5, %%rd6;\n"
 		     "%s"
 		     "%s"
+		     " add.u32 %%r6, %%r6, %%r2;\n"
 		     " add.u32 %%r12, %%r12, 1;\n"
 		     " bra loop;\n"
 		     "done:\n"
@@ -1919,11 +1925,18 @@ static void check_page_writes(unsigned int grain, size_t bytes, unsigned int gro
 			unsigned long long value = (word & 1U) ? second : first;
 			unsigned char expect = (unsigned char)(value >> (8U * byte));
 
-			if (page[i] != expect)
+			if (page[i] != expect) {
+				fprintf(stderr,
+					"page %u byte %u generation %u expect %02x got %02x\n",
+					sample[s], i, generation, expect, page[i]);
 				die("page write did not land in host memory");
+			}
 		}
-		if (grain < PAGE_BYTES && page[grain] != 0)
+		if (grain < PAGE_BYTES && page[grain] != 0) {
+			fprintf(stderr, "page %u byte %u past grain got %02x\n",
+				sample[s], grain, page[grain]);
 			die("page write ran past the grain");
+		}
 	}
 }
 
@@ -1982,8 +1995,10 @@ static void run_page_bw(unsigned int grain, const char *method, size_t bytes, in
 		mbps[rep] = payload / 1e3 / ms;
 		line[rep] = lines / 1e3 / ms;
 	}
-	if (write)
+	if (write) {
+		fflush(stdout);
 		check_page_writes(grain, bytes, groups, rounds);
+	}
 	printf("page_bw grain=%u op=%s method=%s warps=%u page_warps=%u rounds=%u pages=%u MBps=%.2f line_MBps=%.2f\n",
 	       grain, write ? "wr" : "rd", method, PAGE_BW_WARPS, page_warps, rounds, pages,
 	       median3(mbps[0], mbps[1], mbps[2]),

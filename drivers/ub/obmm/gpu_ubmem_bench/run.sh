@@ -17,7 +17,7 @@ set -euo pipefail
 dir=$(cd "$(dirname "$0")" && pwd)
 bin="$dir/gpu_ubmem_bench"
 name=${NAME:-gpu_ubmem}
-size=${SIZE:-128M}
+size=${SIZE:-4G}
 
 build()
 {

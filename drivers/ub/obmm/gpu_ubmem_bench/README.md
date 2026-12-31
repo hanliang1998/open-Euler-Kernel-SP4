@@ -14,6 +14,7 @@ ublmbench 的计时访问由 CPU 发出。这里每一次计时访问都由 GPU 
 | `traverse` | `traverse_lat_rd_ub_64B` | 按粒度顺序读完整块 64MB |
 | `bw` | `bw_mem_ub` | 带宽上限：`rd` 读、`wr` 写、`rdwr` 读后写，各输出一行 |
 | `scatter` | ascend-copy-bench 的离散拷贝 | 随机 656B 记录在远端内存和 GPU 显存之间拷贝，`h2d` / `d2h` 两个方向 |
+| `page` | 每 4K 页只读前 656B | 两种方法：`w1` 一个 warp 发两条读，`w2` 两个 warp 各发一条读 |
 
 时延和遍历的粒度：`4 8 16 32 64 128 256 512 1024 264 656`。带宽不分粒度。
 
@@ -80,6 +81,35 @@ scatter op=h2d max_MBps=<最高带宽> warps=<对应的 warp 数>
 
 和 `bw` 的区别：`bw` 是整块连续读写；scatter 每条只有 656B，地址随机，每条会碰到 6 个 128B 缓存行，更接近真实业务。
 
+## 4K 页跨步 page
+
+只读每个 4K 页的前 656B，页与页之间空出 3440B。默认使用 4GiB，也就是 1048576 页。`GPU_UBMEM_PAGE_MB` 可以改小，但不能少于 6912 页。原来的时延、遍历、带宽和 scatter 仍只用 64MB。
+
+656B 要两条读指令。两种方法：
+
+| 方法 | 谁来读一页 | 指令 |
+|---|---|---|
+| `w1` | 1 个 warp | 先 32 个线程各读 16B（512B），再 9 个线程各读 16B（144B） |
+| `w2` | 2 个 warp | 第一个 warp 读 512B；第二个 warp 只有 9 个线程读 144B |
+
+带宽：6912 个 warp 同时跑，也就是 64 × 108。`w1` 每个 warp 负责自己的页；`w2` 每两个 warp 负责一页，所以同时有 3456 页在读。每个 warp 按这个间隔继续往后的页，直到覆盖整个区域。计时用 CUDA event，先预热，再连续跑 4 遍，取 3 次的中位数。
+
+```text
+page_bw method=w1 warps=6912 pages=<页数> MBps=<按 656B 计> line_MBps=<按 768B 计>
+```
+
+`MBps` 只算每页 656B 有效数据。656B 会碰到 6 个 128B 缓存行，共 768B，`line_MBps` 按这个算。
+
+时延：指针追逐。每页开头存着下一页的编号，这一页的 656B 全部读回来之后，才能读下一页。同一次追逐里始终是同一个 warp（`w2` 是同一对 warp），不是每页重新启动一个 warp。
+
+`w2` 的两个 warp 同时发出各自的读。这一页要等两个 warp 的数据都回来，才公布下一页编号。所以一页的时延是较慢的那一段读完的时间，不是两段相加。
+
+```text
+page_lat method=w1 order=random ns=<每页时延> steps=<页数> warps=1
+```
+
+`ns` 是整次追逐的时间除以页数。随机顺序和顺序各测一次。
+
 ## 编译
 
 在 node2 上：
@@ -96,8 +126,10 @@ make
 node1 保持内存借出。在 node2 上先建立 cacheable NUMA 借用：
 
 ```shell
-./run.sh setup
+SIZE=4G ./run.sh setup
 ```
+
+`page` 默认映射 4GiB。借用小于 4GiB 时，`mbind` 会失败。原来的 128MB 借用不够跑 `page`。
 
 记下打印的 numa-id，然后：
 
@@ -116,6 +148,7 @@ node1 保持内存借出。在 node2 上先建立 cacheable NUMA 借用：
 ./gpu_ubmem_bench bw <numa-id>
 ./gpu_ubmem_bench scatter <numa-id>
 ./gpu_ubmem_bench scatter <numa-id> h2d
+./gpu_ubmem_bench page <numa-id>
 ./gpu_ubmem_bench all <numa-id>
 ```
 
@@ -125,7 +158,7 @@ node1 保持内存借出。在 node2 上先建立 cacheable NUMA 借用：
 ./run.sh local
 ```
 
-程序会把 64MB 绑到指定 NUMA 节点，确认第一页落在该节点，再用 `cuMemHostRegister` 交给 GPU。若 `cuMemHostRegister` 失败，先确认用的是 NUMA 借用，而不是地址落在 GPU DMA 范围之外的 share 映射。
+时延、遍历、带宽和 scatter 把 64MB 绑到指定 NUMA 节点，`page` 默认绑 4GiB。程序确认第一页落在该节点，再用 `cuMemHostRegister` 交给 GPU。若 `cuMemHostRegister` 失败，先确认用的是 NUMA 借用，而不是地址落在 GPU DMA 范围之外的 share 映射。
 
 `mlock` 失败时程序会继续跑，但建议把 memlock 限制放开，避免测试过程中页被换出。
 
@@ -153,6 +186,8 @@ runtest/lat_wr/001.log
 runtest/traverse/001.log
 runtest/bw/001.log
 runtest/scatter/001.log
+runtest/page_lat/001.log
+runtest/page_bw/001.log
 ```
 
 按类型查找时，直接打开对应文件夹。例如第二次测试的带宽在 `runtest/bw/002.log`。
@@ -171,6 +206,8 @@ runplot/latency/001.png     读时延和写时延，画在同一张图
 runplot/traverse/001.png    遍历
 runplot/bw/001.png          带宽上限，三根柱子
 runplot/scatter/001.png     离散拷贝：左边带宽，右边每条耗时，横轴是 warp 数
+runplot/page_lat/001.png    4K 页追逐时延，两种方法
+runplot/page_bw/001.png     4K 页带宽，两种方法
 ```
 
 曲线的每个点都标出数值。时延图的读和写默认都画随机访问（`random`），加 `--order seq` 画顺序访问。`lat_rd` 里删掉的行会从 `runtest/raw/` 里找回。旧日志的写时延只有 `raw_ns` 和 `base_ns`，画图时会改用 `raw_ns` 减去同一次测试里同粒度、同顺序的读时延。旧日志的写时延只测了随机顺序，选 `seq` 时写仍画随机，图例会标明。

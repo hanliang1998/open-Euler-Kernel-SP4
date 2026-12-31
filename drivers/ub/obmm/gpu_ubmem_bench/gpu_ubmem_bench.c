@@ -10,6 +10,9 @@
  *   bw        peak read, write and read-then-write bandwidth
  *   scatter   copy of random 656B records, remote <-> GPU memory, one warp
  *             per record, at several numbers of warps
+ *   page      first 656B of every 4K page: bandwidth with 64*108 warps, and
+ *             pointer-chase latency. w1 is one warp and two loads, w2 is two
+ *             warps and one load each
  *
  * An A100 thread moves at most 16 bytes per ld/st. Up to 16B, one thread makes
  * the access. A larger grain is shared by the threads of one warp, 16B each, so
@@ -59,6 +62,12 @@
 #define SCATTER_POISON 0x41
 /* Larger than the 40MB A100 L2, so a pass evicts what the previous one cached. */
 #define L2_FLUSH_BYTES (128UL * 1024UL * 1024UL)
+#define PAGE_BYTES 4096U
+#define PAGE_RECORD 656U
+/* A100: 108 SMs, and at most 64 warps resident on one SM. */
+#define PAGE_BW_WARPS (64U * 108U)
+#define PAGE_BW_PASSES 4U
+#define PAGE_REGION_MB_DEFAULT 4096U
 /* Higher levels may wait for the first load of a grain before issuing the next. */
 #define PTX_OPT_IN_ORDER 1U
 
@@ -173,13 +182,13 @@ static int page_numa_node(void *addr)
 	return status;
 }
 
-static void *map_region(int numa_id, int local)
+static void *map_region(int numa_id, int local, size_t bytes)
 {
 	void *buf;
 	unsigned long mask;
 	int node;
 
-	buf = mmap(NULL, REGION_BYTES, PROT_READ | PROT_WRITE,
+	buf = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
 		   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (buf == MAP_FAILED) {
 		perror("mmap");
@@ -189,22 +198,43 @@ static void *map_region(int numa_id, int local)
 		if (numa_id < 0 || numa_id >= (int)(8 * sizeof(mask)))
 			die("numa id out of range");
 		mask = 1UL << numa_id;
-		if (syscall(SYS_mbind, buf, REGION_BYTES, MPOL_BIND, &mask,
+		if (syscall(SYS_mbind, buf, bytes, MPOL_BIND, &mask,
 			    8 * sizeof(mask), MPOL_MF_MOVE | MPOL_MF_STRICT) != 0) {
 			perror("mbind");
 			exit(1);
 		}
 	}
-	memset(buf, 0, REGION_BYTES);
+	memset(buf, 0, bytes);
 	if (!local) {
 		node = page_numa_node(buf);
 		printf("first page numa node=%d requested=%d\n", node, numa_id);
 		if (node != numa_id)
 			die("pages are not on the borrowed NUMA node");
 	}
-	if (mlock(buf, REGION_BYTES) != 0)
+	if (mlock(buf, bytes) != 0)
 		perror("mlock warning");
 	return buf;
+}
+
+static size_t page_region_bytes(void)
+{
+	const char *text = getenv("GPU_UBMEM_PAGE_MB");
+	unsigned long mb = PAGE_REGION_MB_DEFAULT;
+	size_t bytes;
+
+	if (text && text[0]) {
+		char *end = NULL;
+
+		mb = strtoul(text, &end, 10);
+		if (!end || *end || mb == 0)
+			die("GPU_UBMEM_PAGE_MB must be a positive number of MiB");
+	}
+	bytes = (size_t)mb * 1024UL * 1024UL;
+	if (bytes / PAGE_BYTES < PAGE_BW_WARPS)
+		die("page region is smaller than 6912 pages");
+	if (bytes / PAGE_BYTES > 0xffffffffUL)
+		die("page region has too many pages");
+	return bytes;
 }
 
 static unsigned long long rng_next(unsigned long long *state)
@@ -333,7 +363,7 @@ static int g_clock_khz;
 static CUdeviceptr g_dev;
 static void *g_host;
 
-static void cuda_begin(void *host)
+static void cuda_begin(void *host, size_t bytes)
 {
 	CUresult ret;
 
@@ -382,7 +412,7 @@ static void cuda_begin(void *host)
 	ret = cuCtxSetCurrent(g_ctx);
 	if (ret)
 		die_cu("ctx set", ret);
-	ret = cuMemHostRegister(host, REGION_BYTES,
+	ret = cuMemHostRegister(host, bytes,
 				CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP);
 	if (ret)
 		die_cu("cuMemHostRegister", ret);
@@ -1371,6 +1401,356 @@ static void run_scatter_all(void)
 		run_scatter(k_scatter_ops[i]);
 }
 
+/*
+ * w1: one warp reads the first 656B of a page. Lane i reads 16B at i*16, then
+ * lanes 0..8 read the remaining 144B. Both loads are issued before either is
+ * used, so the page is done only when the later load returns.
+ *
+ * w2: two warps share a page. Warp 0 reads the first 512B, warp 1 reads the
+ * last 144B. They do not wait for each other inside the bandwidth kernel.
+ */
+static void build_page_bw_ptx(char *ptx, size_t ptx_size, int pair)
+{
+	const char *body;
+	int n;
+
+	if (!pair)
+		body =
+		     " shr.u32 %r6, %r5, 5;\n"
+		     " and.b32 %r7, %r4, 31;\n"
+		     " mul.wide.u32 %rd6, %r7, 16;\n"
+		     " setp.lt.u32 %q, %r7, 9;\n"
+		     "loop:\n"
+		     " setp.ge.u32 %p, %r6, %r1;\n"
+		     " @%p bra done;\n"
+		     " mul.wide.u32 %rd5, %r6, 4096;\n"
+		     " add.u64 %rd5, %rd1, %rd5;\n"
+		     " add.u64 %rd7, %rd5, %rd6;\n"
+		     " ld.global.v2.u64 {%rd8, %rd9}, [%rd7];\n"
+		     " @%q ld.global.v2.u64 {%rd10, %rd11}, [%rd7+512];\n"
+		     " add.u64 %rd4, %rd4, %rd8;\n"
+		     " add.u64 %rd4, %rd4, %rd9;\n"
+		     " @%q add.u64 %rd4, %rd4, %rd10;\n"
+		     " @%q add.u64 %rd4, %rd4, %rd11;\n"
+		     " add.u32 %r6, %r6, %r2;\n"
+		     " bra loop;\n";
+	else
+		body =
+		     " shr.u32 %r6, %r5, 6;\n"
+		     " shr.u32 %r8, %r4, 5;\n"
+		     " and.b32 %r7, %r4, 31;\n"
+		     " mul.wide.u32 %rd6, %r7, 16;\n"
+		     " setp.eq.u32 %q, %r8, 0;\n"
+		     " setp.lt.u32 %p, %r7, 9;\n"
+		     " not.pred %p3, %q;\n"
+		     " and.pred %p3, %p3, %p;\n"
+		     "loop:\n"
+		     " setp.ge.u32 %p2, %r6, %r1;\n"
+		     " @%p2 bra done;\n"
+		     " mul.wide.u32 %rd5, %r6, 4096;\n"
+		     " add.u64 %rd5, %rd1, %rd5;\n"
+		     " add.u64 %rd7, %rd5, %rd6;\n"
+		     " @%q ld.global.v2.u64 {%rd8, %rd9}, [%rd7];\n"
+		     " @%q add.u64 %rd4, %rd4, %rd8;\n"
+		     " @%q add.u64 %rd4, %rd4, %rd9;\n"
+		     " @%p3 ld.global.v2.u64 {%rd10, %rd11}, [%rd7+512];\n"
+		     " @%p3 add.u64 %rd4, %rd4, %rd10;\n"
+		     " @%p3 add.u64 %rd4, %rd4, %rd11;\n"
+		     " add.u32 %r6, %r6, %r2;\n"
+		     " bra loop;\n";
+
+	n = snprintf(ptx, ptx_size,
+		     ".version 8.3\n.target sm_80\n.address_size 64\n"
+		     ".visible .entry page_bw(.param .u64 base, .param .u32 pages,"
+		     " .param .u32 groups, .param .u64 sink)\n{\n"
+		     " .reg .u64 %%rd<12>;\n .reg .u32 %%r<9>;\n"
+		     " .reg .pred %%p;\n .reg .pred %%q;\n .reg .pred %%p2;\n .reg .pred %%p3;\n"
+		     " ld.param.u64 %%rd1, [base];\n"
+		     " ld.param.u32 %%r1, [pages];\n"
+		     " ld.param.u32 %%r2, [groups];\n"
+		     " ld.param.u64 %%rd3, [sink];\n"
+		     " mov.u32 %%r3, %%ctaid.x;\n"
+		     " mov.u32 %%r4, %%tid.x;\n"
+		     " mov.u32 %%r8, %%ntid.x;\n"
+		     " mad.lo.u32 %%r5, %%r3, %%r8, %%r4;\n"
+		     " mov.u64 %%rd4, 0;\n"
+		     "%s"
+		     "done:\n"
+		     " setp.eq.u64 %%p, %%rd4, 0x5af3107a4000beef;\n"
+		     " @%%p st.global.u64 [%%rd3], %%rd4;\n"
+		     " ret;\n}\n",
+		     body);
+	finish_snprintf(n, ptx_size);
+}
+
+/*
+ * Two warps chase together. Both issue their loads, each thread adds what it
+ * loaded, then the block waits. Only after that wait does lane 0 publish the
+ * next page index, so the step ends when the slower warp's load has returned.
+ */
+static void build_page_lat_w2_ptx(char *ptx, size_t ptx_size)
+{
+	int n = snprintf(ptx, ptx_size,
+		".version 8.3\n.target sm_80\n.address_size 64\n"
+		".visible .entry page_lat_w2(.param .u64 base, .param .u32 steps,"
+		" .param .u64 cycles, .param .u64 sink)\n{\n"
+		" .reg .u64 %%rd<12>;\n .reg .u32 %%r<8>;\n"
+		" .reg .pred %%p;\n .reg .pred %%q;\n .reg .pred %%p3;\n"
+		" .shared .align 8 .u64 head[64];\n"
+		" .shared .align 8 .u64 tail[18];\n"
+		" .shared .align 4 .u32 next_idx;\n"
+		" ld.param.u64 %%rd1, [base];\n"
+		" ld.param.u32 %%r2, [steps];\n"
+		" ld.param.u64 %%rd2, [cycles];\n"
+		" ld.param.u64 %%rd3, [sink];\n"
+		" mov.u32 %%r4, %%tid.x;\n"
+		" shr.u32 %%r5, %%r4, 5;\n"
+		" and.b32 %%r7, %%r4, 31;\n"
+		" mul.wide.u32 %%rd6, %%r7, 16;\n"
+		" mul.wide.u32 %%rd7, %%r4, 8;\n"
+		" add.u64 %%rd3, %%rd3, %%rd7;\n"
+		" setp.eq.u32 %%q, %%r5, 0;\n"
+		" setp.lt.u32 %%p, %%r7, 9;\n"
+		" not.pred %%p3, %%q;\n"
+		" and.pred %%p3, %%p3, %%p;\n"
+		" mov.u32 %%r3, 0;\n"
+		" mov.u64 %%rd4, 0;\n"
+		" mov.u64 %%rd10, %%clock64;\n"
+		"loop:\n"
+		" mul.wide.u32 %%rd5, %%r3, 4096;\n"
+		" add.u64 %%rd5, %%rd1, %%rd5;\n"
+		" add.u64 %%rd8, %%rd5, %%rd6;\n"
+		" @%%q ld.global.v2.u64 {%%rd0, %%rd9}, [%%rd8];\n"
+		" @%%p3 ld.global.v2.u64 {%%rd10, %%rd11}, [%%rd8+512];\n"
+		/* The shared stores wait for the loads, and the barrier waits for the stores. */
+		" mul.wide.u32 %%rd7, %%r7, 16;\n"
+		" mov.u64 %%rd8, head;\n"
+		" add.u64 %%rd8, %%rd8, %%rd7;\n"
+		" @%%q st.shared.v2.u64 [%%rd8], {%%rd0, %%rd9};\n"
+		" mov.u64 %%rd8, tail;\n"
+		" add.u64 %%rd8, %%rd8, %%rd7;\n"
+		" @%%p3 st.shared.v2.u64 [%%rd8], {%%rd10, %%rd11};\n"
+		" bar.sync 0;\n"
+		" setp.eq.u32 %%p, %%r4, 0;\n"
+		" @%%p ld.shared.u64 %%rd0, [head];\n"
+		" @%%p cvt.u32.u64 %%r3, %%rd0;\n"
+		" @%%p st.shared.u32 [next_idx], %%r3;\n"
+		" bar.sync 0;\n"
+		" ld.shared.u32 %%r3, [next_idx];\n"
+		" @%%q add.u64 %%rd4, %%rd4, %%rd0;\n"
+		" @%%q add.u64 %%rd4, %%rd4, %%rd9;\n"
+		" @%%p3 add.u64 %%rd4, %%rd4, %%rd10;\n"
+		" @%%p3 add.u64 %%rd4, %%rd4, %%rd11;\n"
+		" sub.u32 %%r2, %%r2, 1;\n"
+		" setp.ne.u32 %%p, %%r2, 0;\n"
+		" @%%p bra loop;\n"
+		" mov.u64 %%rd11, %%clock64;\n"
+		" sub.u64 %%rd11, %%rd11, %%rd10;\n"
+		" setp.eq.u32 %%p, %%r4, 0;\n"
+		" @%%p st.global.u64 [%%rd2], %%rd11;\n"
+		" st.global.u64 [%%rd3], %%rd4;\n"
+		" ret;\n}\n");
+	finish_snprintf(n, ptx_size);
+}
+
+static void fill_page_chase(void *buf, size_t bytes, int random)
+{
+	unsigned int pages = (unsigned int)(bytes / PAGE_BYTES);
+	unsigned int *order = malloc(pages * sizeof(*order));
+	unsigned long long state = CHASE_SEED;
+	unsigned int i;
+	unsigned char *base = buf;
+
+	if (!order)
+		die("malloc page order failed");
+	for (i = 0; i < pages; i++)
+		order[i] = i;
+	if (random) {
+		for (i = pages - 1; i > 0; i--) {
+			unsigned int j = (unsigned int)(rng_next(&state) % (i + 1U));
+			unsigned int tmp = order[i];
+
+			order[i] = order[j];
+			order[j] = tmp;
+		}
+	}
+	memset(buf, 0, bytes);
+	for (i = 0; i < pages; i++) {
+		unsigned int cur = order[i];
+		unsigned int next = order[(i + 1U) % pages];
+
+		*(unsigned long long *)(base + (size_t)cur * PAGE_BYTES) = next;
+	}
+	free(order);
+	cache_invalidate(buf, bytes);
+}
+
+static unsigned long long run_page_lat_w2(const char *ptx, unsigned int steps)
+{
+	CUmodule module = load_ptx(ptx, PTX_OPT_IN_ORDER);
+	CUfunction fn;
+	CUdeviceptr cycles_dev = 0;
+	CUdeviceptr sink_dev = 0;
+	CUresult ret;
+	unsigned long long cycles = 0;
+	void *args[4];
+
+	ret = cuModuleGetFunction(&fn, module, "page_lat_w2");
+	if (ret)
+		die_cu("page_lat_w2", ret);
+	ret = cuMemAlloc(&cycles_dev, sizeof(cycles));
+	if (ret)
+		die_cu("alloc cycles", ret);
+	ret = cuMemAlloc(&sink_dev, 2U * WARP_THREADS * sizeof(unsigned long long));
+	if (ret)
+		die_cu("alloc sink", ret);
+	args[0] = &g_dev;
+	args[1] = &steps;
+	args[2] = &cycles_dev;
+	args[3] = &sink_dev;
+	launch(fn, 1, 2U * WARP_THREADS, args);
+	ret = cuCtxSynchronize();
+	if (ret)
+		die_cu("sync", ret);
+	ret = cuMemcpyDtoH(&cycles, cycles_dev, sizeof(cycles));
+	if (ret)
+		die_cu("copy cycles", ret);
+	cuMemFree(sink_dev);
+	cuMemFree(cycles_dev);
+	cuModuleUnload(module);
+	return cycles;
+}
+
+static void run_page_lat(const char *method, size_t bytes, int random)
+{
+	char ptx[PTX_CAP];
+	unsigned int pages = (unsigned int)(bytes / PAGE_BYTES);
+	unsigned int stride = PAGE_BYTES;
+	unsigned int rep;
+	double ns[REPS];
+	int pair = strcmp(method, "w2") == 0;
+
+	fill_page_chase(g_host, bytes, random);
+	if (pair)
+		build_page_lat_w2_ptx(ptx, sizeof(ptx));
+	else
+		build_lat_rd_ptx(ptx, sizeof(ptx), PAGE_RECORD);
+
+	if (pair)
+		(void)run_page_lat_w2(ptx, pages);
+	else
+		(void)run_cycle_kernel(ptx, "lat_rd", WARP_THREADS, stride, pages);
+	for (rep = 0; rep < REPS; rep++) {
+		unsigned long long cycles = pair ?
+			run_page_lat_w2(ptx, pages) :
+			run_cycle_kernel(ptx, "lat_rd", WARP_THREADS, stride, pages);
+
+		ns[rep] = cycles_to_ns(cycles, pages);
+	}
+	printf("page_lat method=%s order=%s ns=%.2f steps=%u warps=%u\n",
+	       method, random ? "random" : "seq",
+	       median3(ns[0], ns[1], ns[2]), pages, pair ? 2U : 1U);
+}
+
+static double time_page_bw(CUfunction fn, unsigned int blocks, unsigned int threads,
+			   void **args, CUevent start, CUevent stop)
+{
+	unsigned int pass;
+	float ms = 0.f;
+	CUresult ret;
+
+	ret = cuEventRecord(start, NULL);
+	if (ret)
+		die_cu("record", ret);
+	for (pass = 0; pass < PAGE_BW_PASSES; pass++)
+		launch(fn, blocks, threads, args);
+	ret = cuEventRecord(stop, NULL);
+	if (ret)
+		die_cu("record", ret);
+	ret = cuEventSynchronize(stop);
+	if (ret)
+		die_cu("event sync", ret);
+	ret = cuEventElapsedTime(&ms, start, stop);
+	if (ret)
+		die_cu("elapsed", ret);
+	if (ms <= 0.f)
+		die("page bandwidth timer returned zero");
+	return (double)ms;
+}
+
+static void run_page_bw(const char *method, size_t bytes)
+{
+	char ptx[PTX_CAP];
+	int pair = strcmp(method, "w2") == 0;
+	unsigned int pages = (unsigned int)(bytes / PAGE_BYTES);
+	unsigned int groups = pair ? PAGE_BW_WARPS / 2U : PAGE_BW_WARPS;
+	unsigned int threads = pair ? 64U : 256U;
+	unsigned int warps_per_block = threads / WARP_THREADS;
+	unsigned int blocks = PAGE_BW_WARPS / warps_per_block;
+	unsigned int rep;
+	double mbps[REPS];
+	double line[REPS];
+	CUmodule module;
+	CUfunction fn;
+	CUdeviceptr sink_dev = 0;
+	CUevent start;
+	CUevent stop;
+	CUresult ret;
+	void *args[4];
+	double payload = (double)pages * PAGE_RECORD * PAGE_BW_PASSES;
+	double lines = (double)pages * 768.0 * PAGE_BW_PASSES;
+
+	memset(g_host, 0, bytes);
+	cache_invalidate(g_host, bytes);
+	build_page_bw_ptx(ptx, sizeof(ptx), pair);
+	module = load_ptx(ptx, PTX_OPT_DEFAULT);
+	ret = cuModuleGetFunction(&fn, module, "page_bw");
+	if (ret)
+		die_cu("page_bw", ret);
+	ret = cuMemAlloc(&sink_dev, sizeof(unsigned long long));
+	if (ret)
+		die_cu("alloc sink", ret);
+	ret = cuEventCreate(&start, 0);
+	if (ret)
+		die_cu("event", ret);
+	ret = cuEventCreate(&stop, 0);
+	if (ret)
+		die_cu("event", ret);
+	args[0] = &g_dev;
+	args[1] = &pages;
+	args[2] = &groups;
+	args[3] = &sink_dev;
+
+	(void)time_page_bw(fn, blocks, threads, args, start, stop);
+	for (rep = 0; rep < REPS; rep++) {
+		double ms = time_page_bw(fn, blocks, threads, args, start, stop);
+
+		mbps[rep] = payload / 1e3 / ms;
+		line[rep] = lines / 1e3 / ms;
+	}
+	printf("page_bw method=%s warps=%u pages=%u MBps=%.2f line_MBps=%.2f\n",
+	       method, PAGE_BW_WARPS, pages,
+	       median3(mbps[0], mbps[1], mbps[2]),
+	       median3(line[0], line[1], line[2]));
+
+	cuEventDestroy(start);
+	cuEventDestroy(stop);
+	cuMemFree(sink_dev);
+	cuModuleUnload(module);
+}
+
+static void run_page(size_t bytes)
+{
+	printf("page region_bytes=%zu pages=%u record=%u warps=%u\n",
+	       bytes, (unsigned int)(bytes / PAGE_BYTES), PAGE_RECORD, PAGE_BW_WARPS);
+	run_page_lat("w1", bytes, 1);
+	run_page_lat("w1", bytes, 0);
+	run_page_lat("w2", bytes, 1);
+	run_page_lat("w2", bytes, 0);
+	run_page_bw("w1", bytes);
+	run_page_bw("w2", bytes);
+}
+
 static void run_all(void)
 {
 	unsigned int i;
@@ -1411,6 +1791,12 @@ static void dump_ptx(unsigned int grain)
 	}
 	build_scatter_ptx(ptx, sizeof(ptx));
 	fputs(ptx, stdout);
+	build_page_bw_ptx(ptx, sizeof(ptx), 0);
+	fputs(ptx, stdout);
+	build_page_bw_ptx(ptx, sizeof(ptx), 1);
+	fputs(ptx, stdout);
+	build_page_lat_w2_ptx(ptx, sizeof(ptx));
+	fputs(ptx, stdout);
 }
 
 static void usage(const char *argv0)
@@ -1423,11 +1809,12 @@ static void usage(const char *argv0)
 		"  %s traverse <numa-id|local> <grain>\n"
 		"  %s bw <numa-id|local>\n"
 		"  %s scatter <numa-id|local> [h2d|d2h]\n"
+		"  %s page <numa-id|local>\n"
 		"  %s all <numa-id|local>\n"
 		"  %s dump <grain>\n"
 		"grains: 4 8 16 32 64 128 256 512 1024 264 656\n"
 		"every timed access is a GPU load or store of cacheable memory\n",
-		argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+		argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv)
@@ -1459,8 +1846,20 @@ int main(int argc, char **argv)
 	if (!local)
 		numa_id = atoi(target);
 
-	buf = map_region(numa_id, local);
-	cuda_begin(buf);
+	if (strcmp(cmd, "page") == 0) {
+		size_t bytes = page_region_bytes();
+
+		buf = map_region(numa_id, local, bytes);
+		cuda_begin(buf, bytes);
+		run_page(bytes);
+		cuda_end();
+		munlock(buf, bytes);
+		munmap(buf, bytes);
+		return 0;
+	}
+
+	buf = map_region(numa_id, local, REGION_BYTES);
+	cuda_begin(buf, REGION_BYTES);
 
 	if (strcmp(cmd, "check") == 0) {
 		rc = run_check();
@@ -1498,6 +1897,9 @@ int main(int argc, char **argv)
 		} else {
 			run_bw_all();
 		}
+	} else if (strcmp(cmd, "page") == 0) {
+		usage(argv[0]);
+		rc = 1;
 	} else if (strcmp(cmd, "scatter") == 0) {
 		if (argc == 3)
 			run_scatter_all();
@@ -1515,5 +1917,16 @@ int main(int argc, char **argv)
 	cuda_end();
 	munlock(buf, REGION_BYTES);
 	munmap(buf, REGION_BYTES);
+
+	if (rc == 0 && strcmp(cmd, "all") == 0) {
+		size_t bytes = page_region_bytes();
+
+		buf = map_region(numa_id, local, bytes);
+		cuda_begin(buf, bytes);
+		run_page(bytes);
+		cuda_end();
+		munlock(buf, bytes);
+		munmap(buf, bytes);
+	}
 	return rc;
 }

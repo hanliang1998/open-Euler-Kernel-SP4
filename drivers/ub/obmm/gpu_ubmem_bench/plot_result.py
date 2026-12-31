@@ -16,6 +16,8 @@ PLOT_TYPES = (
     "traverse",
     "bw",
     "scatter",
+    "page_lat",
+    "page_bw",
 )
 
 # Per-grain bandwidth, only present in runs split from older logs.
@@ -44,6 +46,12 @@ BW_MAX = re.compile(r"^bw op=(\w+) max_MBps=([0-9.]+) threads=(\d+)$")
 SCATTER = re.compile(
     r"^scatter op=(\w+) record=\d+ slot=\d+ records=\d+ warps=(\d+) "
     r"MBps=([0-9.]+) ns_per_record=([0-9.]+) bad_bytes=\d+$"
+)
+PAGE_LAT = re.compile(
+    r"^page_lat method=(\w+) order=(\w+) ns=([0-9.]+) steps=\d+ warps=\d+$"
+)
+PAGE_BW = re.compile(
+    r"^page_bw method=(\w+) warps=\d+ pages=\d+ MBps=([0-9.]+) line_MBps=([0-9.]+)$"
 )
 BW = re.compile(
     r"^bw op=(\w+) grain=(\d+) gpu_ops=(\d+) stride=(\d+) MBps=([0-9.]+)$"
@@ -202,6 +210,53 @@ def draw_scatter(plt, run_name, path, out_path):
     return True
 
 
+def draw_page_lat(plt, run_name, path, out_path, order):
+    names = {"w1": "One warp, two loads", "w2": "Two warps, one load each"}
+    rows = []
+    for match in filter(None, map(PAGE_LAT.match, data_lines(path))):
+        if match.group(2) == order:
+            rows.append((names.get(match.group(1), match.group(1)), float(match.group(3))))
+    if not rows:
+        return False
+    fig, ax = plt.subplots(figsize=(6.4, 4.8))
+    bars = ax.bar([name for name, _ in rows], [ns for _, ns in rows], width=0.55)
+    ax.bar_label(bars, fmt="%.1f", padding=3)
+    ax.margins(y=0.12)
+    ax.set_ylabel("Latency per page (ns)")
+    ax.set_title(f"4K page chase, first 656B ({order})  run {run_name}")
+    ax.grid(True, axis="y", linestyle="--", linewidth=0.5, alpha=0.7)
+    ax.set_axisbelow(True)
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=140)
+    plt.close(fig)
+    return True
+
+
+def draw_page_bw(plt, run_name, path, out_path):
+    names = {"w1": "One warp, two loads", "w2": "Two warps, one load each"}
+    rows = [match.groups() for match in map(PAGE_BW.match, data_lines(path)) if match]
+    if not rows:
+        return False
+    fig, ax = plt.subplots(figsize=(6.4, 4.8))
+    bars = ax.bar(
+        [names.get(method, method) for method, _, _ in rows],
+        [float(mbps) / 1000 for _, mbps, _ in rows],
+        width=0.55,
+    )
+    ax.bar_label(bars, fmt="%.2f", padding=3)
+    ax.margins(y=0.12)
+    ax.set_ylabel("Bandwidth (GB/s, 656B payload)")
+    ax.set_title(f"4K page bandwidth, 6912 warps  run {run_name}")
+    ax.grid(True, axis="y", linestyle="--", linewidth=0.5, alpha=0.7)
+    ax.set_axisbelow(True)
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=140)
+    plt.close(fig)
+    return True
+
+
 def ylabel_for(kind):
     if kind.startswith("bw_"):
         return "Bandwidth (MB/s)"
@@ -323,10 +378,17 @@ def main():
             if kind != "bw" or not old_bw:
                 missing.append(str(path))
             continue
-        if kind in ("bw", "scatter"):
+        if kind in ("bw", "scatter", "page_lat", "page_bw"):
             out_path = out_root / kind / f"{run_name}.png"
-            draw = draw_bw if kind == "bw" else draw_scatter
-            if draw(plt, run_name, path, out_path):
+            if kind == "bw":
+                drawn_ok = draw_bw(plt, run_name, path, out_path)
+            elif kind == "scatter":
+                drawn_ok = draw_scatter(plt, run_name, path, out_path)
+            elif kind == "page_lat":
+                drawn_ok = draw_page_lat(plt, run_name, path, out_path, args.order)
+            else:
+                drawn_ok = draw_page_bw(plt, run_name, path, out_path)
+            if drawn_ok:
                 drawn.append(out_path)
             else:
                 missing.append(str(path))

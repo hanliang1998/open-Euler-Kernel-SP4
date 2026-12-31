@@ -51,7 +51,7 @@ PAGE_LAT = re.compile(
     r"^page_lat (?:grain=(\d+) )?method=(\w+) order=(\w+) ns=([0-9.]+) steps=\d+ warps=(\d+)$"
 )
 PAGE_BW = re.compile(
-    r"^page_bw (?:grain=(\d+) )?(?:op=(\w+) )?method=(\w+) warps=\d+ (?:page_warps=\d+ )?pages=\d+ "
+    r"^page_bw (?:grain=(\d+) )?(?:op=(\w+) )?method=(\w+) warps=\d+ (?:page_warps=\d+ )?(?:rounds=\d+ )?pages=\d+ "
     r"MBps=([0-9.]+) line_MBps=([0-9.]+)$"
 )
 BW = re.compile(

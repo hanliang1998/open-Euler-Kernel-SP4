@@ -104,7 +104,17 @@ page_bw grain=<粒度> op=rd method=wave warps=6912 page_warps=<每页 warp 数>
 page_bw grain=<粒度> op=wr method=wave warps=6912 page_warps=<每页 warp 数> rounds=<本粒度轮数> pages=<页数> MBps=<有效数据> line_MBps=<按缓存行>
 ```
 
-写带宽的地址和粒度与读相同，只是把读换成写。写完后程序抽查几页，确认数据已经落到主机内存，并且没有写到这一段之外。没有写时延测试。
+写带宽的地址和粒度与读相同，只是把读换成写。写 kernel 结束前执行 `membar.sys`，所以写带宽包含等待写入在系统范围内完成的时间。写完后程序抽查几页，确认数据已经落到主机内存，并且没有写到这一段之外。没有写时延测试。
+
+全部粒度跑完后，再测两组 1024B 写带宽，用来比较同一页内地址是否连续。两组都是每页 2 个 warp、每个 warp 写 512B，总 warp 数仍是 6912：
+
+- `contig`：两个 warp 分别写同一页的 0–511B 和 512–1023B。
+- `gap`：两个 warp 分别写同一页的 0–511B 和 2048–2559B，中间空 1024B。
+
+```text
+page_merge layout=contig grain=1024 warps=6912 page_warps=2 rounds=<轮数> pages=<页数> MBps=<有效数据>
+page_merge layout=gap grain=1024 warps=6912 page_warps=2 rounds=<轮数> pages=<页数> MBps=<有效数据>
+```
 
 时延是指针追逐。这一页要读的字节全部回来之后，才读取下一页。`ns` 是总时间除以页数。
 

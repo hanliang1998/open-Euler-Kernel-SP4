@@ -1680,13 +1680,64 @@ static void build_page_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, in
 		     " add.u32 %%r6, %%r6, %%r2;\n"
 		     " bra loop;\n"
 		     "done:\n"
+		     "%s"
 		     " setp.eq.u64 %%p, %%rd4, 0x5af3107a4000beef;\n"
 		     " @%%p st.global.u64 [%%rd3], %%rd4;\n"
 		     " ret;\n}\n",
 		     warps == 1U ? 5U : (warps == 2U ? 6U : warps == 4U ? 7U : 8U),
-		     loads, uses);
+		     loads, uses, write ? " membar.sys;\n" : "");
 		finish_snprintf(n, ptx_size - used);
 	}
+}
+
+/* Two warps write 512B each on one page. second_off is 512 for a contiguous
+ * 1024B write, or 2048 when the two halves are separated by a 1024B gap.
+ */
+static void build_page_merge_ptx(char *ptx, size_t ptx_size, unsigned int second_off)
+{
+	int n;
+
+	n = snprintf(ptx, ptx_size,
+		     ".version 8.3\n.target sm_80\n.address_size 64\n"
+		     ".visible .entry page_merge(.param .u64 base, .param .u32 pages,"
+		     " .param .u32 groups, .param .u64 sink)\n{\n"
+		     " .reg .u64 %%rd<16>;\n .reg .u32 %%r<9>;\n"
+		     " .reg .pred %%p;\n .reg .pred %%q;\n"
+		     " ld.param.u64 %%rd1, [base];\n"
+		     " ld.param.u32 %%r1, [pages];\n"
+		     " ld.param.u32 %%r2, [groups];\n"
+		     " ld.param.u64 %%rd3, [sink];\n"
+		     " mov.u32 %%r3, %%ctaid.x;\n"
+		     " mov.u32 %%r4, %%tid.x;\n"
+		     " mov.u32 %%r8, %%ntid.x;\n"
+		     " mad.lo.u32 %%r0, %%r3, %%r8, %%r4;\n"
+		     " shr.u32 %%r5, %%r4, 5;\n"
+		     " and.b32 %%r7, %%r4, 31;\n"
+		     " shr.u32 %%r6, %%r0, 6;\n"
+		     " mul.wide.u32 %%rd6, %%r7, 16;\n"
+		     " mov.u64 %%rd14, 0x1122334455667788;\n"
+		     " mov.u64 %%rd15, 0x99aabbccddeeff00;\n"
+		     " mov.u64 %%rd4, 0;\n"
+		     "loop:\n"
+		     " setp.ge.u32 %%p, %%r6, %%r1;\n"
+		     " @%%p bra done;\n"
+		     " mul.wide.u32 %%rd5, %%r6, 4096;\n"
+		     " add.u64 %%rd5, %%rd1, %%rd5;\n"
+		     " setp.eq.u32 %%q, %%r5, 0;\n"
+		     " @%%q add.u64 %%rd8, %%rd5, %%rd6;\n"
+		     " @%%q st.global.v2.u64 [%%rd8], {%%rd14, %%rd15};\n"
+		     " setp.eq.u32 %%q, %%r5, 1;\n"
+		     " @%%q add.u64 %%rd8, %%rd5, %%rd6;\n"
+		     " @%%q st.global.v2.u64 [%%rd8+%u], {%%rd14, %%rd15};\n"
+		     " add.u32 %%r6, %%r6, %%r2;\n"
+		     " bra loop;\n"
+		     "done:\n"
+		     " membar.sys;\n"
+		     " setp.eq.u64 %%p, %%rd4, 0x5af3107a4000beef;\n"
+		     " @%%p st.global.u64 [%%rd3], %%rd4;\n"
+		     " ret;\n}\n",
+		     second_off);
+	finish_snprintf(n, ptx_size);
 }
 
 static void build_page_lat_ptx(char *ptx, size_t ptx_size, unsigned int grain, int one_warp)
@@ -1958,6 +2009,94 @@ static void run_page_bw(unsigned int grain, const char *method, size_t bytes, in
 	cuModuleUnload(module);
 }
 
+static void check_page_merge(size_t bytes, unsigned int second_off)
+{
+	const unsigned char *base = g_host;
+	unsigned int pages = (unsigned int)(bytes / PAGE_BYTES);
+	unsigned int sample[] = { 0U, pages / 2U, pages - 1U };
+	unsigned int s;
+	unsigned int i;
+
+	cache_invalidate(g_host, bytes);
+	for (s = 0; s < 3U; s++) {
+		const unsigned char *page = base + (size_t)sample[s] * PAGE_BYTES;
+
+		for (i = 0; i < 512U; i++) {
+			unsigned int word = i / 8U;
+			unsigned int byte = i % 8U;
+			unsigned long long value = (word & 1U) ? 0x99aabbccddeeff00ULL
+							      : 0x1122334455667788ULL;
+			unsigned char expect = (unsigned char)(value >> (8U * byte));
+
+			if (page[i] != expect || page[second_off + i] != expect)
+				die("merge write did not land in host memory");
+		}
+		for (i = 512U; i < second_off; i++) {
+			if (page[i] != 0)
+				die("merge write filled the gap");
+		}
+		if (page[second_off + 512U] != 0)
+			die("merge write ran past the second half");
+	}
+}
+
+static void run_page_merge(size_t bytes, const char *layout, unsigned int second_off)
+{
+	char ptx[PTX_CAP];
+	unsigned int pages = (unsigned int)(bytes / PAGE_BYTES);
+	unsigned int page_warps = 2U;
+	unsigned int groups = PAGE_BW_WARPS / page_warps;
+	unsigned int threads = page_warps * WARP_THREADS;
+	unsigned int rounds = (pages + groups - 1U) / groups;
+	unsigned int rep;
+	double mbps[REPS];
+	CUmodule module;
+	CUfunction fn;
+	CUdeviceptr sink_dev = 0;
+	CUevent start;
+	CUevent stop;
+	CUresult ret;
+	void *args[4];
+	double payload = (double)pages * 1024.0;
+
+	memset(g_host, 0, bytes);
+	cache_invalidate(g_host, bytes);
+	build_page_merge_ptx(ptx, sizeof(ptx), second_off);
+	module = load_ptx(ptx, PTX_OPT_DEFAULT);
+	ret = cuModuleGetFunction(&fn, module, "page_merge");
+	if (ret)
+		die_cu("page_merge", ret);
+	ret = cuMemAlloc(&sink_dev, sizeof(unsigned long long));
+	if (ret)
+		die_cu("alloc sink", ret);
+	ret = cuEventCreate(&start, 0);
+	if (ret)
+		die_cu("event", ret);
+	ret = cuEventCreate(&stop, 0);
+	if (ret)
+		die_cu("event", ret);
+	args[0] = &g_dev;
+	args[1] = &pages;
+	args[2] = &groups;
+	args[3] = &sink_dev;
+
+	(void)time_page_bw(fn, groups, threads, args, start, stop);
+	for (rep = 0; rep < REPS; rep++) {
+		double ms = time_page_bw(fn, groups, threads, args, start, stop);
+
+		mbps[rep] = payload / 1e3 / ms;
+	}
+	check_page_merge(bytes, second_off);
+	printf("page_merge layout=%s grain=1024 warps=%u page_warps=%u rounds=%u pages=%u MBps=%.2f\n",
+	       layout, PAGE_BW_WARPS, page_warps, rounds, pages,
+	       median3(mbps[0], mbps[1], mbps[2]));
+
+	cuEventDestroy(start);
+	cuEventDestroy(stop);
+	cuMemFree(sink_dev);
+	cuModuleUnload(module);
+}
+
 static void run_page(size_t bytes)
 {
 	unsigned int i;
@@ -1976,6 +2115,8 @@ static void run_page(size_t bytes)
 			run_page_lat(grain, "w2", bytes, 0);
 		}
 	}
+	run_page_merge(bytes, "contig", 512U);
+	run_page_merge(bytes, "gap", 2048U);
 }
 
 static void run_all(void)

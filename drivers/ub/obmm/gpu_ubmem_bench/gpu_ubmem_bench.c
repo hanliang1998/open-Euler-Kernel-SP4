@@ -1618,7 +1618,7 @@ static void emit_page_stores(char *dst, size_t cap, unsigned int grain, int one_
 		if (piece < 16U)
 			die("page write grain is below 16B");
 		snprintf(line, sizeof(line),
-			 " %sst.global.v2.u64 [%%rd8+%u], {%%rd14, %%rd15};\n",
+			 " %sst.global.wt.v2.u64 [%%rd8+%u], {%%rd14, %%rd15};\n",
 			 pred, off);
 		append_ptx(dst, cap, line);
 		if ((piece & 8U) != 0U) {
@@ -1627,7 +1627,7 @@ static void emit_page_stores(char *dst, size_t cap, unsigned int grain, int one_
 			if (!one_warp && chunks > 1U)
 				append_ptx(dst, cap, " and.pred %p3, %p3, %q;\n");
 			snprintf(line, sizeof(line),
-				 " @%%p3 st.global.u64 [%%rd8+%u], %%rd14;\n", off);
+				 " @%%p3 st.global.wt.u64 [%%rd8+%u], %%rd14;\n", off);
 			append_ptx(dst, cap, line);
 		}
 	}
@@ -1701,7 +1701,7 @@ static void build_page_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, in
 		     " ret;\n}\n",
 		     warps == 1U ? 5U : (warps == 2U ? 6U : warps == 4U ? 7U : 8U),
 		     loads, uses,
-		     write ? " membar.sys;\n mov.u32 %r8, 1;\n st.global.u32 [%rd3], %r8;\n"
+		     write ? " membar.sys;\n mov.u32 %r8, 1;\n st.global.wt.u32 [%rd3], %r8;\n"
 			   : " setp.eq.u64 %p, %rd4, 0x5af3107a4000beef;\n @%p st.global.u64 [%rd3], %rd4;\n");
 		finish_snprintf(n, ptx_size - used);
 	}
@@ -1927,10 +1927,23 @@ static void check_page_writes(unsigned int grain, size_t bytes, unsigned int gro
 			unsigned char expect = (unsigned char)(value >> (8U * byte));
 
 			if (page[i] != expect) {
+				unsigned char snap[16];
+				CUresult copy_ret;
+
 				fprintf(stderr,
 					"page %u byte %u generation %u expect %02x got %02x observed_generation %u\n",
 					sample[s], i, generation, expect, page[i],
 					(unsigned int)(page[0] ^ 0x88U));
+				copy_ret = cuMemcpyDtoH(snap,
+							g_dev + (CUdeviceptr)sample[s] * PAGE_BYTES,
+							sizeof(snap));
+				if (copy_ret)
+					fprintf(stderr, "device readback failed\n");
+				else
+					fprintf(stderr,
+						"device page %u byte0 %02x observed_generation %u\n",
+						sample[s], snap[0],
+						(unsigned int)(snap[0] ^ 0x88U));
 				die("page write did not land in host memory");
 			}
 		}

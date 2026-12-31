@@ -216,6 +216,21 @@ runplot/page_bw/001.png     4K 页带宽，两种方法
 
 `check` 只有核对结果，不画图。旧版按粒度测带宽的日志仍可拆分和画图，结果在 `bw_rd`、`bw_frd` 等目录。
 
+`page` 的结果也可以单独拆成三个目录，都在 `runtest/` 下：
+
+```shell
+python3 split_page.py gpu_remote_test37
+python3 plot_page.py 001
+```
+
+```text
+runtest/single warp muilte instraction/001.log    w1 时延
+runtest/muilte warp single instraction/001.log    w2 时延
+runtest/read write bandwidth/001.log              读带宽和写带宽
+```
+
+`plot_page.py` 画出三张折线图，每个点标出数值。时延从 ns 换成 us，带宽从 MB/s 换成 GB/s。图在 `runplot/` 下对应的三个目录里。
+
 ## 用 nvbandwidth 交叉验证
 
 `build_nvbandwidth.sh` 编译 NVIDIA 的 nvbandwidth，并打上 `nvbandwidth_host_numa.patch`。环境变量 `NVBW_HOST_NUMA` 指定主机测试缓冲区所在的 NUMA 节点，不设置时和原版一样测本地内存。

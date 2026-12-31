@@ -89,9 +89,9 @@ static const char *k_bw_ops[] = { "rd", "wr", "rdwr" };
 static const unsigned int k_bw_blocks[] = { 16, 32, 64, 128, 256, 512 };
 static const char *k_scatter_ops[] = { "h2d", "d2h" };
 static const unsigned int k_scatter_warps[] = { 1, 4, 16, 64, 256, 1024, 2048, 4096 };
-/* Page test grains: powers of two up to one 4K page, plus the earlier 656B case. */
+/* Page test grains. 264B and 656B are the non-power-of-two cases kept from earlier tests. */
 static const unsigned int k_page_grains[] = {
-	4, 8, 16, 32, 64, 128, 256, 512, 656, 1024, 2048, 4096
+	16, 64, 128, 256, 264, 512, 656, 1024, 2048, 4096
 };
 
 static void die(const char *msg)
@@ -1478,6 +1478,18 @@ static void emit_page_loads(char *dst, size_t cap, unsigned int grain, int one_w
 				 pred, 16U + reg, 17U + reg, off);
 			append_ptx(dst, cap, line);
 			reg += 2U;
+			/* 264B is sixteen 16B loads plus one 8B load on the next lane. */
+			if ((piece & 8U) != 0U) {
+				snprintf(line, sizeof(line), " setp.eq.u32 %%p3, %%r7, %u;\n", lanes);
+				append_ptx(dst, cap, line);
+				if (!one_warp && chunks > 1U)
+					append_ptx(dst, cap, " and.pred %p3, %p3, %q;\n");
+				snprintf(line, sizeof(line),
+					 " @%%p3 ld.global.u64 %%rd%u, [%%rd8+%u];\n",
+					 16U + reg, off);
+				append_ptx(dst, cap, line);
+				reg++;
+			}
 		}
 		(void)latency;
 	}
@@ -1528,6 +1540,21 @@ static void emit_page_use(char *dst, size_t cap, unsigned int grain, int one_war
 					 pred, off, 16U + reg, 17U + reg);
 				append_ptx(dst, cap, line);
 				reg += 2U;
+				if ((piece & 8U) != 0U) {
+					snprintf(line, sizeof(line), " setp.eq.u32 %%p3, %%r7, %u;\n",
+						 lanes);
+					append_ptx(dst, cap, line);
+					if (!one_warp && chunks > 1U)
+						append_ptx(dst, cap, " and.pred %p3, %p3, %q;\n");
+					snprintf(line, sizeof(line),
+						 " mul.wide.u32 %%rd7, %%r7, 16;\n"
+						 " mov.u64 %%rd9, page_buf;\n"
+						 " add.u64 %%rd9, %%rd9, %%rd7;\n"
+						 " @%%p3 st.shared.u64 [%%rd9+%u], %%rd%u;\n",
+						 off, 16U + reg);
+					append_ptx(dst, cap, line);
+					reg++;
+				}
 			}
 		} else if (piece < 16U) {
 			snprintf(line, sizeof(line), " %sadd.u64 %%rd4, %%rd4, %%rd%u;\n",
@@ -1541,6 +1568,16 @@ static void emit_page_use(char *dst, size_t cap, unsigned int grain, int one_war
 				 pred, 16U + reg, pred, 17U + reg);
 			append_ptx(dst, cap, line);
 			reg += 2U;
+			if ((piece & 8U) != 0U) {
+				snprintf(line, sizeof(line), " setp.eq.u32 %%p3, %%r7, %u;\n", lanes);
+				append_ptx(dst, cap, line);
+				if (!one_warp && chunks > 1U)
+					append_ptx(dst, cap, " and.pred %p3, %p3, %q;\n");
+				snprintf(line, sizeof(line), " @%%p3 add.u64 %%rd4, %%rd4, %%rd%u;\n",
+					 16U + reg);
+				append_ptx(dst, cap, line);
+				reg++;
+			}
 		}
 	}
 }

@@ -117,10 +117,196 @@ out:
 	ummu_core_put_device(dev);
 }
 
-int ummu_sva_matt_map(struct ummu_matt_domain *matt_domain, unsigned long addr,
-		      struct sg_table *sgt, int prot)
+/* GPU peer mappings carry physical addresses without backing pages. */
+static int sva_matt_inner_map_phys_sg(u32 tid, unsigned long addr,
+				      struct sg_table *sgt,
+				      int prot, size_t *mapped)
 {
-	ssize_t l_mapped, r_mapped;
+	struct iommu_domain *domain;
+	struct scatterlist *sg;
+	unsigned long cur_iova = addr;
+	size_t done = 0;
+	struct device *dev;
+	int iommu_prot;
+	int ret = 0;
+	int i;
+	phys_addr_t translated;
+
+	if (!sgt || !sgt->sgl || !sgt->nents || !mapped)
+		return -EINVAL;
+
+	*mapped = 0;
+
+	dev = get_sva_separated_dev(tid);
+	if (!dev)
+		return -ENODEV;
+
+	domain = iommu_get_domain_for_dev(dev);
+	if (!domain) {
+		ret = -ENOENT;
+		goto out;
+	}
+
+	iommu_prot = prot & ~IOMMU_CACHE;
+	iommu_prot |= IOMMU_MMIO;
+
+	pr_debug("[PHYS-SG] map begin: tid=%u domain=%px "
+		"iova=0x%lx nents=%u prot=0x%x pgsize_bitmap=0x%lx\n",
+		tid, domain, addr, sgt->nents,
+		iommu_prot, domain->pgsize_bitmap);
+
+	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+		phys_addr_t pa = (phys_addr_t)sg_dma_address(sg);
+		size_t len = sg_dma_len(sg);
+
+		if (sg_page(sg)) {
+			pr_err("[PHYS-SG] invalid page-backed SG: "
+			       "tid=%u entry=%d page=%px\n",
+			       tid, i, sg_page(sg));
+			ret = -EINVAL;
+			goto rollback;
+		}
+
+		if (!len) {
+			pr_err("[PHYS-SG] zero length: "
+			       "tid=%u entry=%d pa=%pa\n",
+			       tid, i, &pa);
+			ret = -EINVAL;
+			goto rollback;
+		}
+
+		pr_debug("[PHYS-SG] map entry: tid=%u entry=%d "
+			"iova=0x%lx pa=%pa len=0x%zx\n",
+			tid, i, cur_iova, &pa, len);
+
+		ret = iommu_map(domain, cur_iova, pa, len,
+				iommu_prot, GFP_KERNEL);
+		if (ret) {
+			pr_err("[PHYS-SG] iommu_map failed: "
+			       "tid=%u entry=%d iova=0x%lx "
+			       "pa=%pa len=0x%zx ret=%d\n",
+			       tid, i, cur_iova, &pa, len, ret);
+			goto rollback;
+		}
+
+		translated = iommu_iova_to_phys(domain, cur_iova);
+		pr_debug("[PHYS-SG] verify: tid=%u domain=%px "
+			 "iova=0x%lx expected_pa=%pa translated_pa=%pa\n",
+			 tid, domain, cur_iova, &pa, &translated);
+
+		if (translated != pa) {
+			pr_err("[PHYS-SG] verify mismatch: tid=%u "
+			       "iova=0x%lx expected=%pa actual=%pa\n",
+			       tid, cur_iova, &pa, &translated);
+			ret = -EFAULT;
+			goto rollback;
+		}
+
+		cur_iova += len;
+		done += len;
+	}
+
+	*mapped = done;
+
+	pr_debug("[PHYS-SG] map success: tid=%u "
+		"iova=[0x%lx,0x%lx) mapped=0x%zx\n",
+		tid, addr, addr + done, done);
+
+	goto out;
+
+rollback:
+	if (done) {
+		size_t unmapped;
+
+		unmapped = iommu_unmap(domain, addr, done);
+
+		pr_err("[PHYS-SG] map rollback: tid=%u "
+		       "iova=0x%lx mapped=0x%zx unmapped=0x%zx\n",
+		       tid, addr, done, unmapped);
+	}
+
+out:
+	ummu_core_put_device(dev);
+	return ret;
+}
+
+static int sva_matt_inner_unmap_phys_sg(u32 tid,
+					unsigned long addr,
+					size_t size)
+{
+	struct iommu_domain *domain;
+	struct device *dev;
+	size_t unmapped;
+	int ret = 0;
+
+	dev = get_sva_separated_dev(tid);
+	if (!dev)
+		return -ENODEV;
+
+	domain = iommu_get_domain_for_dev(dev);
+	if (!domain) {
+		ret = -ENOENT;
+		goto out;
+	}
+
+	pr_debug("[PHYS-SG] unmap begin: tid=%u domain=%px "
+		"iova=0x%lx size=0x%zx\n",
+		tid, domain, addr, size);
+
+	unmapped = iommu_unmap(domain, addr, size);
+	if (unmapped != size) {
+		pr_err("[PHYS-SG] unmap incomplete: tid=%u "
+		       "iova=0x%lx expected=0x%zx actual=0x%zx\n",
+		       tid, addr, size, unmapped);
+		ret = -EFAULT;
+	} else {
+		pr_debug("[PHYS-SG] unmap success: tid=%u "
+			"iova=[0x%lx,0x%lx) size=0x%zx\n",
+			tid, addr, addr + size, size);
+	}
+
+out:
+	ummu_core_put_device(dev);
+	return ret;
+}
+
+int ummu_sva_matt_unmap_phys_sg(struct ummu_matt_domain *matt_domain,
+				unsigned long addr, size_t size)
+{
+	int first_ret = 0;
+	int ret;
+
+	if (unlikely(!matt_domain || !size))
+		return -EINVAL;
+
+	if (!check_tid_mm_matched(matt_domain))
+		return -EPERM;
+
+	if (matt_domain->l_tid != UMMU_INVALID_TID) {
+		ret = sva_matt_inner_unmap_phys_sg(
+			matt_domain->l_tid, addr, size);
+		if (ret && !first_ret)
+			first_ret = ret;
+	}
+
+	if (matt_domain->r_tid != UMMU_INVALID_TID) {
+		ret = sva_matt_inner_unmap_phys_sg(
+			matt_domain->r_tid, addr, size);
+		if (ret && !first_ret)
+			first_ret = ret;
+	}
+
+	return first_ret;
+}
+EXPORT_SYMBOL_GPL(ummu_sva_matt_unmap_phys_sg);
+
+static int __ummu_sva_matt_map(struct ummu_matt_domain *matt_domain,
+			       unsigned long addr,
+			       struct sg_table *sgt,
+			       int prot, bool phys_sg)
+{
+	size_t l_mapped = 0;
+	size_t r_mapped = 0;
 	int ret;
 
 	if (unlikely(!matt_domain || !sgt))
@@ -130,27 +316,64 @@ int ummu_sva_matt_map(struct ummu_matt_domain *matt_domain, unsigned long addr,
 		return -EPERM;
 
 	if (matt_domain->l_tid != UMMU_INVALID_TID) {
-		ret = sva_matt_inner_map(matt_domain->l_tid,
-					 addr, sgt, prot, &l_mapped);
+		if (phys_sg)
+			ret = sva_matt_inner_map_phys_sg(
+				matt_domain->l_tid, addr, sgt,
+				prot, &l_mapped);
+		else
+			ret = sva_matt_inner_map(
+				matt_domain->l_tid, addr, sgt,
+				prot, &l_mapped);
+
 		if (ret)
 			return ret;
 	}
 
 	if (matt_domain->r_tid != UMMU_INVALID_TID) {
-		ret = sva_matt_inner_map(matt_domain->r_tid,
-					 addr, sgt, prot, &r_mapped);
+		if (phys_sg)
+			ret = sva_matt_inner_map_phys_sg(
+				matt_domain->r_tid, addr, sgt,
+				prot, &r_mapped);
+		else
+			ret = sva_matt_inner_map(
+				matt_domain->r_tid, addr, sgt,
+				prot, &r_mapped);
+
 		if (ret)
 			goto err_out;
 	}
 
 	return 0;
+
 err_out:
-	if (matt_domain->l_tid != UMMU_INVALID_TID)
-		sva_matt_inner_unmap(matt_domain->l_tid, addr, l_mapped);
+	if (matt_domain->l_tid != UMMU_INVALID_TID) {
+		if (phys_sg)
+			(void)sva_matt_inner_unmap_phys_sg(
+				matt_domain->l_tid,
+				addr, l_mapped);
+		else
+			sva_matt_inner_unmap(
+				matt_domain->l_tid,
+				addr, l_mapped);
+	}
 
 	return ret;
 }
+
+int ummu_sva_matt_map(struct ummu_matt_domain *matt_domain,
+		      unsigned long addr, struct sg_table *sgt, int prot)
+{
+	return __ummu_sva_matt_map(matt_domain, addr, sgt, prot, false);
+}
 EXPORT_SYMBOL_GPL(ummu_sva_matt_map);
+
+int ummu_sva_matt_map_phys_sg(struct ummu_matt_domain *matt_domain,
+			      unsigned long addr,
+			      struct sg_table *sgt, int prot)
+{
+	return __ummu_sva_matt_map(matt_domain, addr, sgt, prot, true);
+}
+EXPORT_SYMBOL_GPL(ummu_sva_matt_map_phys_sg);
 
 int ummu_sva_matt_unmap(struct ummu_matt_domain *matt_domain,
 			unsigned long addr, size_t size)

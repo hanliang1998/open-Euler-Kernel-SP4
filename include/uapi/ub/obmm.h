@@ -122,6 +122,18 @@ struct obmm_cmd_unimport {
 #define OBMM_CMD_DECLARE_PREIMPORT   _IOWR('x', 6, struct obmm_cmd_preimport)
 #define OBMM_CMD_UNDECLARE_PREIMPORT _IOW('x', 7, struct obmm_cmd_preimport)
 
+/* Test-only: pin or unpin a CUDA buffer from the allocating process. */
+#define OBMM_GPU_PIN_TEST_PIN	1U
+#define OBMM_GPU_PIN_TEST_UNPIN	0U
+
+struct obmm_cmd_gpu_pin_test {
+	__u64 va;
+	__u64 length;
+	__u32 op;
+} __attribute__((aligned(8)));
+
+#define OBMM_CMD_GPU_PIN_TEST _IOW('x', 8, struct obmm_cmd_gpu_pin_test)
+
 /* 2bits */
 #define OBMM_SHM_MEM_CACHE_RESV     0x0
 #define OBMM_SHM_MEM_NORMAL         0x1

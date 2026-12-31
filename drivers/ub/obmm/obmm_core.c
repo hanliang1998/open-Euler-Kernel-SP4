@@ -433,6 +433,7 @@ static long obmm_dev_ioctl(struct file *file __always_unused, unsigned int cmd, 
 		struct obmm_cmd_addr_query query;
 		struct obmm_cmd_export_pid export_pid;
 		struct obmm_cmd_preimport preimport;
+		struct obmm_cmd_gpu_pin_test gpu_pin;
 	} cmd_param;
 
 	if (!static_branch_likely(&obmm_enabled)) {
@@ -566,6 +567,21 @@ static long obmm_dev_ioctl(struct file *file __always_unused, unsigned int cmd, 
 
 		ret = obmm_unpreimport(&cmd_param.preimport);
 	} break;
+	case OBMM_CMD_GPU_PIN_TEST: {
+		ret = (int)copy_from_user(&cmd_param.gpu_pin, (void __user *)arg,
+					  sizeof(struct obmm_cmd_gpu_pin_test));
+		if (ret) {
+			pr_err("failed to load GPU pin argument\n");
+			return -EFAULT;
+		}
+
+		if (cmd_param.gpu_pin.op == OBMM_GPU_PIN_TEST_PIN)
+			ret = obmm_gpu_pin_test(cmd_param.gpu_pin.va, cmd_param.gpu_pin.length);
+		else if (cmd_param.gpu_pin.op == OBMM_GPU_PIN_TEST_UNPIN)
+			ret = obmm_gpu_unpin_test();
+		else
+			ret = -EINVAL;
+	} break;
 	default:
 		ret = -ENOTTY;
 	}
@@ -661,6 +677,7 @@ static void __exit obmm_exit(void)
 	module_addr_check_exit();
 	obmm_shm_dev_exit();
 	misc_deregister(&obmm_dev_handle);
+	obmm_gpu_unpin_test();
 	ubmempool_allocator_exit();
 
 	pr_info("obmm_module: exit completed\n");

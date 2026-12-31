@@ -1,0 +1,193 @@
+diff --git a/host_numa.h b/host_numa.h
+new file mode 100644
+index 0000000..80a9e50
+--- /dev/null
++++ b/host_numa.h
+@@ -0,0 +1,129 @@
++/*
++ * Optional host buffer placement for nvbandwidth.
++ * NVBW_HOST_NUMA=<node> puts every host test buffer on that NUMA node.
++ * Unset or empty keeps the upstream allocation path.
++ */
++#ifndef HOST_NUMA_H_
++#define HOST_NUMA_H_
++
++#include <cerrno>
++#include <climits>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <vector>
++
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++namespace host_numa {
++
++constexpr int kMaxNodes = 1024;
++constexpr size_t kAlign = 2UL * 1024 * 1024;
++
++// Returns the requested node, or -1 when NVBW_HOST_NUMA is not set.
++inline int requestedNode() {
++    const char *text = std::getenv("NVBW_HOST_NUMA");
++    if (!text || !*text) {
++        return -1;
++    }
++    char *end = nullptr;
++    errno = 0;
++    long node = std::strtol(text, &end, 10);
++    if (errno || *end || node < 0 || node >= kMaxNodes) {
++        throw std::string("NVBW_HOST_NUMA is not a valid NUMA node: ") + text;
++    }
++    return static_cast<int>(node);
++}
++
++inline size_t freeBytes(int node) {
++    std::ifstream in("/sys/devices/system/node/node" + std::to_string(node) + "/meminfo");
++    std::string word;
++    while (in >> word) {
++        size_t kib = 0;
++        if (word == "MemFree:" && in >> kib) {
++            return kib * 1024;
++        }
++    }
++    throw "NVBW_HOST_NUMA: NUMA node " + std::to_string(node) + " does not exist";
++}
++
++inline size_t mappedSize(size_t size) {
++    size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
++    return (size + page - 1) / page * page;
++}
++
++inline void checkPlacement(void *buffer, size_t bytes, int node) {
++    size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
++    std::vector<void *> pages;
++    for (size_t off = 0; off < bytes; off += page) {
++        pages.push_back(static_cast<char *>(buffer) + off);
++    }
++    std::vector<int> status(pages.size(), -1);
++    if (syscall(SYS_move_pages, 0, pages.size(), pages.data(), nullptr, status.data(), 0) != 0) {
++        throw std::string("NVBW_HOST_NUMA: move_pages failed: ") + std::strerror(errno);
++    }
++    for (int where : status) {
++        if (where != node) {
++            throw "NVBW_HOST_NUMA: a page is on node " + std::to_string(where) +
++                ", expected node " + std::to_string(node);
++        }
++    }
++}
++
++// Maps mappedSize(size) bytes, 2 MiB aligned, with every page on the node.
++inline void *allocate(size_t size, int node, bool hugePages) {
++    const size_t bytes = mappedSize(size);
++    const size_t available = freeBytes(node);
++    // MPOL_BIND never falls back to another node, so running out would OOM-kill us.
++    if (bytes > available) {
++        throw "NVBW_HOST_NUMA: node " + std::to_string(node) + " has " +
++            std::to_string(available >> 20) + " MiB free but the buffer needs " +
++            std::to_string(bytes >> 20) + " MiB; use a smaller -b or borrow more memory";
++    }
++
++    void *raw = mmap(nullptr, bytes + kAlign, PROT_READ | PROT_WRITE,
++                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (raw == MAP_FAILED) {
++        throw std::string("NVBW_HOST_NUMA: mmap failed: ") + std::strerror(errno);
++    }
++    char *begin = static_cast<char *>(raw);
++    char *buffer = reinterpret_cast<char *>(
++        (reinterpret_cast<uintptr_t>(raw) + kAlign - 1) / kAlign * kAlign);
++    char *end = begin + bytes + kAlign;
++    if (buffer != begin) {
++        munmap(begin, buffer - begin);
++    }
++    if (buffer + bytes != end) {
++        munmap(buffer + bytes, end - (buffer + bytes));
++    }
++
++    try {
++        constexpr int kBind = 2;  // MPOL_BIND, without depending on libnuma headers
++        constexpr size_t kBits = sizeof(unsigned long) * CHAR_BIT;
++        unsigned long mask[kMaxNodes / kBits] = {};
++        mask[node / kBits] = 1UL << (node % kBits);
++        if (syscall(SYS_mbind, buffer, bytes, kBind, mask, kMaxNodes + 1UL, 0) != 0) {
++            throw std::string("NVBW_HOST_NUMA: mbind failed: ") + std::strerror(errno);
++        }
++        if (hugePages && madvise(buffer, bytes, MADV_HUGEPAGE) != 0) {
++            throw std::string("NVBW_HOST_NUMA: madvise failed: ") + std::strerror(errno);
++        }
++        std::memset(buffer, 0, bytes);
++        checkPlacement(buffer, bytes, node);
++    } catch (...) {
++        munmap(buffer, bytes);
++        throw;
++    }
++    std::cerr << "host buffer: " << (bytes >> 20) << " MiB on NUMA node " << node << "\n";
++    return buffer;
++}
++
++}  // namespace host_numa
++
++#endif  // HOST_NUMA_H_
+diff --git a/memcpy.cpp b/memcpy.cpp
+index 0502d7e..b4b72b4 100644
+--- a/memcpy.cpp
++++ b/memcpy.cpp
+@@ -30,6 +30,7 @@
+ 
+ #ifndef _WIN32
+ #include <sys/mman.h>
++#include "host_numa.h"
+ #endif
+ 
+ MemcpyBuffer::MemcpyBuffer(size_t bufferSize): bufferSize(bufferSize), buffer(nullptr) {}
+@@ -478,7 +479,17 @@ HostBuffer::HostBuffer(size_t bufferSize, int targetDeviceId): MemcpyBuffer(buff
+     CU_ASSERT(cuCtxSetCurrent(targetCtx));
+ 
+ #if !defined(_WIN32)
+-    if (gSettings.useHugePages) {
++    const int hostNode = host_numa::requestedNode();
++    if (hostNode >= 0) {
++        buffer = host_numa::allocate(bufferSize, hostNode, gSettings.useHugePages);
++        numaMapSize = host_numa::mappedSize(bufferSize);
++        CU_ASSERT(cuMemHostRegister(buffer, numaMapSize,
++                                    CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP));
++        // The tests hand the host pointer to the GPU, so both addresses must match.
++        CUdeviceptr devicePtr = 0;
++        CU_ASSERT(cuMemHostGetDevicePointer(&devicePtr, buffer, 0));
++        ASSERT(devicePtr == (CUdeviceptr)buffer);
++    } else if (gSettings.useHugePages) {
+         buffer = aligned_alloc(2 * 1024 * 1024, bufferSize);
+         int err = madvise(buffer, bufferSize, MADV_HUGEPAGE);
+         ASSERT(err == 0);
+@@ -498,6 +509,12 @@ HostBuffer::HostBuffer(size_t bufferSize, int targetDeviceId): MemcpyBuffer(buff
+ }
+ 
+ HostBuffer::~HostBuffer() {
++#if !defined(_WIN32)
++    if (numaMapSize) {
++        CU_ASSERT(cuMemHostUnregister(buffer));
++        munmap(buffer, numaMapSize);
++    } else
++#endif
+     if (isMemoryOwnedByCUDA(buffer)) {
+         if (gSettings.useHugePages) {
+             CU_ASSERT(cuMemHostUnregister(buffer));
+diff --git a/memcpy.h b/memcpy.h
+index 8c87a93..4623159 100644
+--- a/memcpy.h
++++ b/memcpy.h
+@@ -105,6 +105,9 @@ class MemcpyBuffer {
+ 
+ // Represents the host buffer abstraction
+ class HostBuffer : public MemcpyBuffer {
++ private:
++    // Non-zero when NVBW_HOST_NUMA placed this buffer.
++    size_t numaMapSize = 0;
+  public:
+     // NUMA affinity is set here through allocation of memory in the socket group where `targetDeviceId` resides
+     HostBuffer(size_t bufferSize, int targetDeviceId);

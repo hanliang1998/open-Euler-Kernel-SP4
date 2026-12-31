@@ -1,0 +1,147 @@
+diff --git a/cpu_cache.h b/cpu_cache.h
+new file mode 100644
+index 0000000..ce6a0e3
+--- /dev/null
++++ b/cpu_cache.h
+@@ -0,0 +1,27 @@
++/*
++ * Optional CPU cache flush for the host latency test.
++ * NVBW_FLUSH_CACHE=once  flush after the CPU writes the pointer chain
++ * NVBW_FLUSH_CACHE=each  also flush before every timed GPU run
++ * Unset or empty keeps the upstream behavior.
++ */
++#ifndef CPU_CACHE_H_
++#define CPU_CACHE_H_
++
++#include <cstddef>
++
++namespace cpu_cache {
++
++enum class Mode { Off, Once, Each };
++
++// Throws when NVBW_FLUSH_CACHE has an unknown value.
++Mode mode();
++
++// Writes back and drops the CPU cache lines of a host buffer.
++void flush(const void *buffer, size_t size);
++
++// For NVBW_FLUSH_CACHE=each. Does nothing for GPU memory or in other modes.
++void flushBeforeRun(const void *buffer, size_t size);
++
++}  // namespace cpu_cache
++
++#endif  // CPU_CACHE_H_
+diff --git a/kernels.cu b/kernels.cu
+index 9943be5..8052bb3 100644
+--- a/kernels.cu
++++ b/kernels.cu
+@@ -20,6 +20,7 @@
+ #include "kernels.cuh"
+ #include "kernels_le_tma.hpp"
+ #include "multimem_ptx.cuh"
++#include "cpu_cache.h"
+ #if __CUDA_ARCH__ >= 900
+ // Compile-time compute capability checks fail without this
+ #include <cuda_awbarrier_primitives.h>  // __mbarrier_*
+@@ -389,6 +390,7 @@ double latencyPtrChaseKernel(const int srcId, void* data, size_t size, unsigned
+     CU_ASSERT(cuStreamCreate(&stream, CU_STREAM_DEFAULT));
+ 
+     for (int targetBlock = 0; targetBlock < smCount; ++targetBlock) {
++        cpu_cache::flushBeforeRun(data, size);
+         CUDA_ASSERT(cudaEventRecord(start, stream));
+         kernel(stream, data, size, latencyMemAccessCnt / smCount, targetBlock, smCount);
+         CUDA_ASSERT(cudaEventRecord(end, stream));
+diff --git a/memcpy.cpp b/memcpy.cpp
+index b4b72b4..339fb18 100644
+--- a/memcpy.cpp
++++ b/memcpy.cpp
+@@ -32,6 +32,63 @@
+ #include <sys/mman.h>
+ #include "host_numa.h"
+ #endif
++#include "cpu_cache.h"
++
++namespace cpu_cache {
++
++Mode mode() {
++    const char *text = std::getenv("NVBW_FLUSH_CACHE");
++    const std::string value = text ? text : "";
++    if (value.empty()) {
++        return Mode::Off;
++    }
++    if (value == "once") {
++        return Mode::Once;
++    }
++    if (value == "each") {
++        return Mode::Each;
++    }
++    throw "NVBW_FLUSH_CACHE must be once or each, not: " + value;
++}
++
++void flush(const void *buffer, size_t size) {
++    const uintptr_t begin = reinterpret_cast<uintptr_t>(buffer);
++    const uintptr_t end = begin + size;
++#if defined(__aarch64__)
++    uint64_t ctr = 0;
++    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++    const uintptr_t line = 4UL << ((ctr >> 16) & 0xf);
++    // Finish the CPU writes before cleaning the lines they touched.
++    __asm__ volatile("dsb sy" ::: "memory");
++    for (uintptr_t p = begin & ~(line - 1); p < end; p += line) {
++        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
++    }
++    __asm__ volatile("dsb sy" ::: "memory");
++#elif defined(__x86_64__)
++    const uintptr_t line = 64;
++    __builtin_ia32_mfence();
++    for (uintptr_t p = begin & ~(line - 1); p < end; p += line) {
++        __builtin_ia32_clflush(reinterpret_cast<const void *>(p));
++    }
++    __builtin_ia32_mfence();
++#else
++    (void)end;
++    throw std::string("NVBW_FLUSH_CACHE is not supported on this CPU");
++#endif
++}
++
++void flushBeforeRun(const void *buffer, size_t size) {
++    if (mode() != Mode::Each) {
++        return;
++    }
++    CUmemorytype type = CU_MEMORYTYPE_DEVICE;
++    CU_ASSERT(cuPointerGetAttribute(&type, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)buffer));
++    if (type == CU_MEMORYTYPE_HOST) {
++        flush(buffer, size);
++    }
++}
++
++}  // namespace cpu_cache
+ 
+ MemcpyBuffer::MemcpyBuffer(size_t bufferSize): bufferSize(bufferSize), buffer(nullptr) {}
+ 
+diff --git a/testcase.cpp b/testcase.cpp
+index d33e5f7..3d5727e 100644
+--- a/testcase.cpp
++++ b/testcase.cpp
+@@ -20,6 +20,7 @@
+ #include "output.h"
+ #include "testcase.h"
+ #include "inline_common.h"
++#include "cpu_cache.h"
+ 
+ // ============================================================================
+ // LEBufferStrategy Implementation
+@@ -249,6 +250,13 @@ void Testcase::latencyHelper(const MemcpyBuffer &dataBuffer, bool measureDeviceT
+         for (uint64_t i = 0; i < n_ptrs; i++) {
+             hostMem[i].next = &hostMem[(i + strideLen) % n_ptrs];
+         }
++        const cpu_cache::Mode flushMode = cpu_cache::mode();
++        if (flushMode != cpu_cache::Mode::Off) {
++            cpu_cache::flush(hostMem, dataBuffer.getBufferSize());
++            std::cerr << "CPU cache: flushed after writing the pointer chain"
++                      << (flushMode == cpu_cache::Mode::Each ? " and before every GPU run" : "")
++                      << "\n";
++        }
+     }
+ }
+ 

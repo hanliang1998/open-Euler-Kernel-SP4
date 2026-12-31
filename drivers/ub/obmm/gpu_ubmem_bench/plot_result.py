@@ -51,7 +51,7 @@ PAGE_LAT = re.compile(
     r"^page_lat (?:grain=(\d+) )?method=(\w+) order=(\w+) ns=([0-9.]+) steps=\d+ warps=(\d+)$"
 )
 PAGE_BW = re.compile(
-    r"^page_bw (?:grain=(\d+) )?method=(\w+) warps=\d+ (?:page_warps=\d+ )?pages=\d+ "
+    r"^page_bw (?:grain=(\d+) )?(?:op=(\w+) )?method=(\w+) warps=\d+ (?:page_warps=\d+ )?pages=\d+ "
     r"MBps=([0-9.]+) line_MBps=([0-9.]+)$"
 )
 BW = re.compile(
@@ -220,6 +220,9 @@ def page_series(path, order, value_index, grain_index, method_index, order_index
             continue
         grain = int(match.group(grain_index) or 656)
         method = match.group(method_index)
+        if order_index is None:
+            op = match.group(2) or "rd"
+            method = f"{method} {op}"
         grains.add(grain)
         series.setdefault(method, []).append((grain, float(match.group(value_index))))
     return series, sorted(grains)
@@ -231,7 +234,7 @@ def draw_page_curve(plt, run_name, path, out_path, order, latency):
         ylabel = "Latency per page (ns)"
         title = f"4K page chase ({order})  run {run_name}"
     else:
-        series, grains = page_series(path, None, 3, 1, 2)
+        series, grains = page_series(path, None, 4, 1, 3)
         ylabel = "Bandwidth (GB/s, payload)"
         title = f"4K page bandwidth, 6912 warps  run {run_name}"
         series = {name: [(g, v / 1000) for g, v in points] for name, points in series.items()}
@@ -240,6 +243,10 @@ def draw_page_curve(plt, run_name, path, out_path, order, latency):
     names = {
         "w1": "One warp",
         "w2": "One warp per 512B",
+        "w1 rd": "Read, one warp",
+        "w2 rd": "Read, one warp per 512B",
+        "w1 wr": "Write, one warp",
+        "w2 wr": "Write, one warp per 512B",
     }
     fig, ax = plt.subplots(figsize=(11, 5.6))
     positions = {grain: index for index, grain in enumerate(grains)}

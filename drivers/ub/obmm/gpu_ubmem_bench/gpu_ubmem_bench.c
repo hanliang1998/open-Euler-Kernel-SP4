@@ -1582,7 +1582,55 @@ static void emit_page_use(char *dst, size_t cap, unsigned int grain, int one_war
 	}
 }
 
-static void build_page_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, int one_warp)
+/* Same lanes and addresses as the read kernel, but each access is a store. */
+static void emit_page_stores(char *dst, size_t cap, unsigned int grain, int one_warp)
+{
+	unsigned int chunks = (grain + 511U) / 512U;
+	unsigned int chunk;
+	char line[192];
+
+	append_ptx(dst, cap,
+		   " mov.u64 %rd14, 0x1122334455667788;\n"
+		   " mov.u64 %rd15, 0x99aabbccddeeff00;\n");
+	for (chunk = 0; chunk < chunks; chunk++) {
+		unsigned int off = chunk * 512U;
+		unsigned int left = grain - off;
+		unsigned int piece = left > 512U ? 512U : left;
+		unsigned int lanes = piece >= 16U ? piece / 16U : 1U;
+		const char *pred = "";
+
+		if (!one_warp && chunks > 1U) {
+			snprintf(line, sizeof(line), " setp.eq.u32 %%q, %%r5, %u;\n", chunk);
+			append_ptx(dst, cap, line);
+			pred = "@%q ";
+		}
+		if (lanes < WARP_THREADS || piece < 16U) {
+			snprintf(line, sizeof(line), " setp.lt.u32 %%p3, %%r7, %u;\n", lanes);
+			append_ptx(dst, cap, line);
+			if (pred[0])
+				append_ptx(dst, cap, " and.pred %p3, %p3, %q;\n");
+			pred = "@%p3 ";
+		}
+		if (piece < 16U)
+			die("page write grain is below 16B");
+		snprintf(line, sizeof(line),
+			 " %sst.global.v2.u64 [%%rd8+%u], {%%rd14, %%rd15};\n",
+			 pred, off);
+		append_ptx(dst, cap, line);
+		if ((piece & 8U) != 0U) {
+			snprintf(line, sizeof(line), " setp.eq.u32 %%p3, %%r7, %u;\n", lanes);
+			append_ptx(dst, cap, line);
+			if (!one_warp && chunks > 1U)
+				append_ptx(dst, cap, " and.pred %p3, %p3, %q;\n");
+			snprintf(line, sizeof(line),
+				 " @%%p3 st.global.u64 [%%rd8+%u], %%rd14;\n", off);
+			append_ptx(dst, cap, line);
+		}
+	}
+}
+
+static void build_page_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, int one_warp,
+			      int write)
 {
 	char loads[ACCESS_CAP];
 	char uses[ACCESS_CAP];
@@ -1591,12 +1639,22 @@ static void build_page_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, in
 
 	loads[0] = '\0';
 	uses[0] = '\0';
-	emit_page_loads(loads, sizeof(loads), grain, one_warp, 0);
-	emit_page_use(uses, sizeof(uses), grain, one_warp, 0);
+	if (write) {
+		emit_page_stores(loads, sizeof(loads), grain, one_warp);
+	} else {
+		emit_page_loads(loads, sizeof(loads), grain, one_warp, 0);
+		emit_page_use(uses, sizeof(uses), grain, one_warp, 0);
+	}
 	n = snprintf(ptx, ptx_size,
 		     ".version 8.3\n.target sm_80\n.address_size 64\n"
-		     ".visible .entry page_bw(.param .u64 base, .param .u32 pages,"
-		     " .param .u32 groups, .param .u64 sink)\n{\n"
+		     ".visible .entry %s(.param .u64 base, .param .u32 pages,"
+		     " .param .u32 groups, .param .u64 sink)\n{\n",
+		     write ? "page_wr" : "page_bw");
+	finish_snprintf(n, ptx_size);
+	{
+		size_t used = strlen(ptx);
+
+		n = snprintf(ptx + used, ptx_size - used,
 		     " .reg .u64 %%rd<40>;\n .reg .u32 %%r<9>;\n"
 		     " .reg .pred %%p;\n .reg .pred %%q;\n .reg .pred %%p3;\n"
 		     " ld.param.u64 %%rd1, [base];\n"
@@ -1628,7 +1686,8 @@ static void build_page_bw_ptx(char *ptx, size_t ptx_size, unsigned int grain, in
 		     " ret;\n}\n",
 		     warps == 1U ? 5U : (warps == 2U ? 6U : warps == 4U ? 7U : 8U),
 		     loads, uses);
-	finish_snprintf(n, ptx_size);
+		finish_snprintf(n, ptx_size - used);
+	}
 }
 
 static void build_page_lat_ptx(char *ptx, size_t ptx_size, unsigned int grain, int one_warp)
@@ -1806,7 +1865,34 @@ static double time_page_bw(CUfunction fn, unsigned int blocks, unsigned int thre
 	return (double)ms;
 }
 
-static void run_page_bw(unsigned int grain, const char *method, size_t bytes)
+static void check_page_writes(unsigned int grain, size_t bytes)
+{
+	const unsigned char *base = g_host;
+	unsigned int pages = (unsigned int)(bytes / PAGE_BYTES);
+	unsigned int sample[] = { 0U, pages / 2U, pages - 1U };
+	unsigned int s;
+	unsigned int i;
+
+	cache_invalidate(g_host, bytes);
+	for (s = 0; s < 3U; s++) {
+		const unsigned char *page = base + (size_t)sample[s] * PAGE_BYTES;
+
+		for (i = 0; i < grain; i++) {
+			unsigned int word = i / 8U;
+			unsigned int byte = i % 8U;
+			unsigned long long value = (word & 1U) ? 0x99aabbccddeeff00ULL
+							      : 0x1122334455667788ULL;
+			unsigned char expect = (unsigned char)(value >> (8U * byte));
+
+			if (page[i] != expect)
+				die("page write did not land in host memory");
+		}
+		if (grain < PAGE_BYTES && page[grain] != 0)
+			die("page write ran past the grain");
+	}
+}
+
+static void run_page_bw(unsigned int grain, const char *method, size_t bytes, int write)
 {
 	char ptx[PTX_CAP];
 	int one_warp = strcmp(method, "w1") == 0;
@@ -1833,11 +1919,11 @@ static void run_page_bw(unsigned int grain, const char *method, size_t bytes)
 		die("page warp group exceeds one block");
 	memset(g_host, 0, bytes);
 	cache_invalidate(g_host, bytes);
-	build_page_bw_ptx(ptx, sizeof(ptx), grain, one_warp);
+	build_page_bw_ptx(ptx, sizeof(ptx), grain, one_warp, write);
 	module = load_ptx(ptx, PTX_OPT_DEFAULT);
-	ret = cuModuleGetFunction(&fn, module, "page_bw");
+	ret = cuModuleGetFunction(&fn, module, write ? "page_wr" : "page_bw");
 	if (ret)
-		die_cu("page_bw", ret);
+		die_cu(write ? "page_wr" : "page_bw", ret);
 	ret = cuMemAlloc(&sink_dev, sizeof(unsigned long long));
 	if (ret)
 		die_cu("alloc sink", ret);
@@ -1859,8 +1945,10 @@ static void run_page_bw(unsigned int grain, const char *method, size_t bytes)
 		mbps[rep] = payload / 1e3 / ms;
 		line[rep] = lines / 1e3 / ms;
 	}
-	printf("page_bw grain=%u method=%s warps=%u page_warps=%u pages=%u MBps=%.2f line_MBps=%.2f\n",
-	       grain, method, PAGE_BW_WARPS, page_warps, pages,
+	if (write)
+		check_page_writes(grain, bytes);
+	printf("page_bw grain=%u op=%s method=%s warps=%u page_warps=%u pages=%u MBps=%.2f line_MBps=%.2f\n",
+	       grain, write ? "wr" : "rd", method, PAGE_BW_WARPS, page_warps, pages,
 	       median3(mbps[0], mbps[1], mbps[2]),
 	       median3(line[0], line[1], line[2]));
 
@@ -1881,11 +1969,13 @@ static void run_page(size_t bytes)
 
 		run_page_lat(grain, "w1", bytes, 1);
 		run_page_lat(grain, "w1", bytes, 0);
-		run_page_bw(grain, "w1", bytes);
+		run_page_bw(grain, "w1", bytes, 0);
+		run_page_bw(grain, "w1", bytes, 1);
 		if (page_grain_warps(grain) > 1U) {
 			run_page_lat(grain, "w2", bytes, 1);
 			run_page_lat(grain, "w2", bytes, 0);
-			run_page_bw(grain, "w2", bytes);
+			run_page_bw(grain, "w2", bytes, 0);
+			run_page_bw(grain, "w2", bytes, 1);
 		}
 	}
 }
@@ -1930,9 +2020,13 @@ static void dump_ptx(unsigned int grain)
 	}
 	build_scatter_ptx(ptx, sizeof(ptx));
 	fputs(ptx, stdout);
-	build_page_bw_ptx(ptx, sizeof(ptx), 4096, 1);
+	build_page_bw_ptx(ptx, sizeof(ptx), 4096, 1, 0);
 	fputs(ptx, stdout);
-	build_page_bw_ptx(ptx, sizeof(ptx), 4096, 0);
+	build_page_bw_ptx(ptx, sizeof(ptx), 4096, 0, 0);
+	fputs(ptx, stdout);
+	build_page_bw_ptx(ptx, sizeof(ptx), 264, 1, 1);
+	fputs(ptx, stdout);
+	build_page_bw_ptx(ptx, sizeof(ptx), 4096, 0, 1);
 	fputs(ptx, stdout);
 	build_page_lat_ptx(ptx, sizeof(ptx), 4096, 0);
 	fputs(ptx, stdout);

@@ -83,7 +83,7 @@ scatter op=h2d max_MBps=<最高带宽> warps=<对应的 warp 数>
 
 ## 4K 页跨步 page
 
-只读每个 4K 页开头的一段，页与页之间的其余字节不读。粒度是 `16 64 128 256 264 512 656 1024 2048 4096`。借用 4GiB，测试默认映射其中 3072MiB。`GPU_UBMEM_PAGE_MB` 可以改大小，但不能少于 6912 页，也不能超过节点上的空闲内存。原来的时延、遍历、带宽和 scatter 仍只用 64MB。
+每个 4K 页只访问开头的一段，页与页之间的其余字节不访问。带宽分别测读和写，时延只测读。粒度是 `16 64 128 256 264 512 656 1024 2048 4096`。借用 4GiB，测试默认映射其中 3072MiB。`GPU_UBMEM_PAGE_MB` 可以改大小，但不能少于 6912 页，也不能超过节点上的空闲内存。原来的时延、遍历、带宽和 scatter 仍只用 64MB。
 
 一个 warp 一条指令最多读 512B。粒度不超过 512B 时只用 1 个 warp。更大的粒度按每 512B 增加 warp：
 
@@ -100,8 +100,11 @@ scatter op=h2d max_MBps=<最高带宽> warps=<对应的 warp 数>
 带宽每次都启动 6912 个 warp。`w1` 时每个 warp 读一页；`w2` 时一页由多个 warp 合读，同时在读的页数是 `6912 / page_warps`。计时用 CUDA event，先预热，再连续跑 4 遍，取 3 次中位数。
 
 ```text
-page_bw grain=<粒度> method=w1 warps=6912 page_warps=<每页 warp 数> pages=<页数> MBps=<有效数据> line_MBps=<按缓存行>
+page_bw grain=<粒度> op=rd method=w1 warps=6912 page_warps=<每页 warp 数> pages=<页数> MBps=<有效数据> line_MBps=<按缓存行>
+page_bw grain=<粒度> op=wr method=w1 warps=6912 page_warps=<每页 warp 数> pages=<页数> MBps=<有效数据> line_MBps=<按缓存行>
 ```
+
+写带宽的地址和粒度与读相同，只是把读换成写。写完后程序抽查几页，确认数据已经落到主机内存，并且没有写到这一段之外。没有写时延测试。
 
 时延是指针追逐。这一页要读的字节全部回来之后，才读取下一页。`ns` 是总时间除以页数。
 

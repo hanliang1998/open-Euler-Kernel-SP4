@@ -67,7 +67,8 @@
 /* A100: 108 SMs, and at most 64 warps resident on one SM. */
 #define PAGE_BW_WARPS (64U * 108U)
 #define PAGE_BW_PASSES 4U
-#define PAGE_REGION_MB_DEFAULT 4096U
+/* Leave room on the borrowed node. Mapping the whole node can reclaim the first page. */
+#define PAGE_REGION_MB_DEFAULT 3072U
 /* Higher levels may wait for the first load of a grain before issuing the next. */
 #define PTX_OPT_IN_ORDER 1U
 
@@ -204,13 +205,19 @@ static void *map_region(int numa_id, int local, size_t bytes)
 			exit(1);
 		}
 	}
-	memset(buf, 0, bytes);
+	/* Touch the first page before filling the rest, so the node check sees a resident page. */
+	*(volatile unsigned char *)buf = 0;
 	if (!local) {
 		node = page_numa_node(buf);
+		if (node < 0) {
+			fprintf(stderr, "move_pages status=%d, first page is not resident\n", node);
+			die("could not read the NUMA node of the first page");
+		}
 		printf("first page numa node=%d requested=%d\n", node, numa_id);
 		if (node != numa_id)
 			die("pages are not on the borrowed NUMA node");
 	}
+	memset(buf, 0, bytes);
 	if (mlock(buf, bytes) != 0)
 		perror("mlock warning");
 	return buf;

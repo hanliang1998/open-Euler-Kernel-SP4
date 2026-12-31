@@ -83,7 +83,7 @@ scatter op=h2d max_MBps=<最高带宽> warps=<对应的 warp 数>
 
 ## 4K 页跨步 page
 
-只读每个 4K 页的前 656B，页与页之间空出 3440B。默认使用 4GiB，也就是 1048576 页。`GPU_UBMEM_PAGE_MB` 可以改小，但不能少于 6912 页。原来的时延、遍历、带宽和 scatter 仍只用 64MB。
+只读每个 4K 页的前 656B，页与页之间空出 3440B。借用 4GiB，测试默认映射其中 3072MiB，给节点留出余量。映射满整个节点时，前面的页可能被回收，节点检查会失败。`GPU_UBMEM_PAGE_MB` 可以改大小，但不能少于 6912 页，也不能超过节点上的空闲内存。原来的时延、遍历、带宽和 scatter 仍只用 64MB。
 
 656B 要两条读指令。两种方法：
 
@@ -129,7 +129,7 @@ node1 保持内存借出。在 node2 上先建立 cacheable NUMA 借用：
 SIZE=4G ./run.sh setup
 ```
 
-`page` 默认映射 4GiB。借用小于 4GiB 时，`mbind` 会失败。原来的 128MB 借用不够跑 `page`。
+借用 4GiB。`page` 默认只映射 3072MiB，不要把整个节点映射满。原来的 128MB 借用不够跑 `page`。
 
 记下打印的 numa-id，然后：
 
@@ -158,7 +158,7 @@ SIZE=4G ./run.sh setup
 ./run.sh local
 ```
 
-时延、遍历、带宽和 scatter 把 64MB 绑到指定 NUMA 节点，`page` 默认绑 4GiB。程序确认第一页落在该节点，再用 `cuMemHostRegister` 交给 GPU。若 `cuMemHostRegister` 失败，先确认用的是 NUMA 借用，而不是地址落在 GPU DMA 范围之外的 share 映射。
+时延、遍历、带宽和 scatter 把 64MB 绑到指定 NUMA 节点，`page` 默认绑 3072MiB。程序确认第一页落在该节点，再用 `cuMemHostRegister` 交给 GPU。若 `cuMemHostRegister` 失败，先确认用的是 NUMA 借用，而不是地址落在 GPU DMA 范围之外的 share 映射。
 
 `mlock` 失败时程序会继续跑，但建议把 memlock 限制放开，避免测试过程中页被换出。
 

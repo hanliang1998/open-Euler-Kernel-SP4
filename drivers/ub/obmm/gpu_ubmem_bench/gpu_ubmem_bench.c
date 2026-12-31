@@ -8,6 +8,8 @@
  *   lat_wr    write latency = (chase + store + membar) - chase
  *   traverse  sequential read of the whole region
  *   bw        peak read, write and read-then-write bandwidth
+ *   scatter   copy of random 656B records, remote <-> GPU memory, one warp
+ *             per record, at several numbers of warps
  *
  * An A100 thread moves at most 16 bytes per ld/st. Up to 16B, one thread makes
  * the access. A larger grain is shared by the threads of one warp, 16B each, so
@@ -48,6 +50,15 @@
 #define ACCESS_CAP 8192
 #define WARP_THREADS 32U
 #define PTX_OPT_DEFAULT 4U
+#define SCATTER_RECORD 656U
+/* Remote slots start on a 128B GPU line, as in ascend-copy-bench. */
+#define SCATTER_SLOT 768U
+#define SCATTER_RECORDS 16384U
+#define SCATTER_PASSES 16U
+#define SCATTER_SEED 0x5ca77e5ULL
+#define SCATTER_POISON 0x41
+/* Larger than the 40MB A100 L2, so a pass evicts what the previous one cached. */
+#define L2_FLUSH_BYTES (128UL * 1024UL * 1024UL)
 /* Higher levels may wait for the first load of a grain before issuing the next. */
 #define PTX_OPT_IN_ORDER 1U
 
@@ -65,6 +76,8 @@ static const unsigned int k_grains[] = {
 static const char *k_bw_ops[] = { "rd", "wr", "rdwr" };
 /* Peak bandwidth is the best result over these concurrency levels. */
 static const unsigned int k_bw_blocks[] = { 16, 32, 64, 128, 256, 512 };
+static const char *k_scatter_ops[] = { "h2d", "d2h" };
+static const unsigned int k_scatter_warps[] = { 1, 4, 16, 64, 256, 1024, 2048, 4096 };
 
 static void die(const char *msg)
 {
@@ -278,6 +291,7 @@ static CUresult (*cuMemHostGetDevicePointer)(CUdeviceptr *, void *, unsigned int
 static CUresult (*cuMemAlloc)(CUdeviceptr *, size_t);
 static CUresult (*cuMemFree)(CUdeviceptr);
 static CUresult (*cuMemcpyDtoH)(void *, CUdeviceptr, size_t);
+static CUresult (*cuMemcpyHtoD)(CUdeviceptr, const void *, size_t);
 static CUresult (*cuMemsetD8)(CUdeviceptr, unsigned char, size_t);
 static CUresult (*cuModuleLoadDataEx)(CUmodule *, const void *, unsigned int, int *, void **);
 static CUresult (*cuModuleUnload)(CUmodule);
@@ -340,6 +354,7 @@ static void cuda_begin(void *host)
 	cuMemAlloc = load_sym("cuMemAlloc_v2");
 	cuMemFree = load_sym("cuMemFree_v2");
 	cuMemcpyDtoH = load_sym("cuMemcpyDtoH_v2");
+	cuMemcpyHtoD = load_sym("cuMemcpyHtoD_v2");
 	cuMemsetD8 = load_sym("cuMemsetD8_v2");
 	cuModuleLoadDataEx = load_sym("cuModuleLoadDataEx");
 	cuModuleUnload = load_sym("cuModuleUnload");
@@ -721,6 +736,69 @@ static void build_check_ptx(char *ptx, size_t ptx_size, int write)
 	finish_snprintf(n, ptx_size);
 }
 
+/*
+ * Warp w copies records w, w + warps, ... Lane i takes 16B unit i of the
+ * record, so the first instruction moves 512B and the second the rest. Each
+ * pair is {source offset, destination offset}, both in bytes.
+ */
+static void build_scatter_ptx(char *ptx, size_t ptx_size)
+{
+	unsigned int units = SCATTER_RECORD / 16U;
+	unsigned int rest = units % WARP_THREADS;
+	char tail[256];
+	int n;
+
+	tail[0] = '\0';
+	if (rest) {
+		n = snprintf(tail, sizeof(tail),
+			     " @%%q ld.global.v2.u64 {%%rd12, %%rd13}, [%%rd8+%u];\n"
+			     " st.global.v2.u64 [%%rd9], {%%rd10, %%rd11};\n"
+			     " @%%q st.global.v2.u64 [%%rd9+%u], {%%rd12, %%rd13};\n",
+			     16U * WARP_THREADS, 16U * WARP_THREADS);
+		finish_snprintf(n, sizeof(tail));
+	} else {
+		snprintf(tail, sizeof(tail), " st.global.v2.u64 [%%rd9], {%%rd10, %%rd11};\n");
+	}
+	n = snprintf(ptx, ptx_size,
+		     ".version 8.3\n.target sm_80\n.address_size 64\n"
+		     ".visible .entry scatter(.param .u64 src, .param .u64 dst,"
+		     " .param .u64 pairs, .param .u32 count)\n{\n"
+		     " .reg .u64 %%rd<14>;\n .reg .u32 %%r<8>;\n .reg .pred %%p;\n .reg .pred %%q;\n"
+		     " ld.param.u64 %%rd1, [src];\n"
+		     " ld.param.u64 %%rd2, [dst];\n"
+		     " ld.param.u64 %%rd3, [pairs];\n"
+		     " ld.param.u32 %%r1, [count];\n"
+		     " mov.u32 %%r2, %%tid.x;\n"
+		     " and.b32 %%r3, %%r2, 31;\n"
+		     " mov.u32 %%r4, %%ctaid.x;\n"
+		     " mov.u32 %%r5, %%ntid.x;\n"
+		     " mad.lo.u32 %%r6, %%r4, %%r5, %%r2;\n"
+		     " shr.u32 %%r6, %%r6, 5;\n"
+		     " mov.u32 %%r7, %%nctaid.x;\n"
+		     " mul.lo.u32 %%r7, %%r7, %%r5;\n"
+		     " shr.u32 %%r7, %%r7, 5;\n"
+		     " mul.wide.u32 %%rd4, %%r3, 16;\n"
+		     " setp.lt.u32 %%q, %%r3, %u;\n"
+		     "loop:\n"
+		     " setp.ge.u32 %%p, %%r6, %%r1;\n"
+		     " @%%p bra done;\n"
+		     " mul.wide.u32 %%rd5, %%r6, 16;\n"
+		     " add.u64 %%rd5, %%rd3, %%rd5;\n"
+		     " ld.global.nc.v2.u64 {%%rd6, %%rd7}, [%%rd5];\n"
+		     " add.u64 %%rd8, %%rd1, %%rd6;\n"
+		     " add.u64 %%rd8, %%rd8, %%rd4;\n"
+		     " add.u64 %%rd9, %%rd2, %%rd7;\n"
+		     " add.u64 %%rd9, %%rd9, %%rd4;\n"
+		     " ld.global.v2.u64 {%%rd10, %%rd11}, [%%rd8];\n"
+		     "%s"
+		     " add.u32 %%r6, %%r6, %%r7;\n"
+		     " bra loop;\n"
+		     "done:\n"
+		     " ret;\n}\n",
+		     rest, tail);
+	finish_snprintf(n, ptx_size);
+}
+
 static double cycles_to_ns(unsigned long long cycles, unsigned int steps)
 {
 	return (double)cycles * 1e6 / (double)g_clock_khz / (double)steps;
@@ -1032,6 +1110,267 @@ static void run_bw_all(void)
 		run_bw(k_bw_ops[i]);
 }
 
+static unsigned char scatter_byte(unsigned int slot, unsigned int col)
+{
+	return (unsigned char)(slot * 131U + (slot >> 8) + col * 17U);
+}
+
+/* Every slot holds its own record; the bytes after the record are poison. */
+static void fill_scatter_source(unsigned char *buf)
+{
+	unsigned int slots = (unsigned int)(REGION_BYTES / SCATTER_SLOT);
+	unsigned int slot;
+	unsigned int col;
+
+	memset(buf, SCATTER_POISON, REGION_BYTES);
+	for (slot = 0; slot < slots; slot++)
+		for (col = 0; col < SCATTER_RECORD; col++)
+			buf[(size_t)slot * SCATTER_SLOT + col] = scatter_byte(slot, col);
+}
+
+/* The first `count` slots of a random order, so no slot is used twice. */
+static void pick_slots(unsigned int *out, unsigned int count, unsigned long long seed)
+{
+	unsigned int slots = (unsigned int)(REGION_BYTES / SCATTER_SLOT);
+	unsigned int *order = malloc(slots * sizeof(*order));
+	unsigned long long state = seed;
+	unsigned int i;
+
+	if (!order)
+		die("malloc slot order failed");
+	for (i = 0; i < slots; i++)
+		order[i] = i;
+	for (i = 0; i < count; i++) {
+		unsigned int j = i + (unsigned int)(rng_next(&state) % (slots - i));
+		unsigned int tmp = order[i];
+
+		order[i] = order[j];
+		order[j] = tmp;
+		out[i] = order[i];
+	}
+	free(order);
+}
+
+static size_t count_diff(const unsigned char *got, const unsigned char *want, size_t len)
+{
+	size_t bad = 0;
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		bad += got[i] != want[i];
+	return bad;
+}
+
+struct scatter_ctx {
+	int d2h;
+	CUfunction fn;
+	CUdeviceptr gpu;
+	CUdeviceptr pairs;
+	CUdeviceptr flush;
+	CUevent start;
+	CUevent stop;
+	unsigned char *source;
+	unsigned char *expected;
+	unsigned char *readback;
+	void *args[4];
+};
+
+static void scatter_poison_dst(struct scatter_ctx *c)
+{
+	CUresult ret;
+
+	if (c->d2h) {
+		memset(g_host, SCATTER_POISON, REGION_BYTES);
+		cache_invalidate(g_host, REGION_BYTES);
+		return;
+	}
+	ret = cuMemsetD8(c->gpu, SCATTER_POISON, REGION_BYTES);
+	if (ret)
+		die_cu("poison gpu", ret);
+}
+
+/* Bytes that differ from what the copies must leave, on both sides. */
+static size_t scatter_verify(struct scatter_ctx *c)
+{
+	CUresult ret = cuMemcpyDtoH(c->readback, c->gpu, REGION_BYTES);
+
+	if (ret)
+		die_cu("read back gpu", ret);
+	cache_invalidate(g_host, REGION_BYTES);
+	if (c->d2h)
+		return count_diff(g_host, c->expected, REGION_BYTES) +
+		       count_diff(c->readback, c->source, REGION_BYTES);
+	return count_diff(c->readback, c->expected, REGION_BYTES) +
+	       count_diff(g_host, c->source, REGION_BYTES);
+}
+
+/*
+ * One timed pass over all records. The L2 is flushed first, outside the
+ * timing, so no record is served from what an earlier pass left there.
+ */
+static double scatter_pass_ms(struct scatter_ctx *c, unsigned int warps)
+{
+	unsigned int threads = warps < 8U ? warps * WARP_THREADS : 8U * WARP_THREADS;
+	unsigned int blocks = warps < 8U ? 1U : warps / 8U;
+	float ms = 0.f;
+	CUresult ret;
+
+	ret = cuMemsetD8(c->flush, (unsigned char)warps, L2_FLUSH_BYTES);
+	if (ret)
+		die_cu("flush l2", ret);
+	ret = cuEventRecord(c->start, NULL);
+	if (ret)
+		die_cu("record", ret);
+	launch(c->fn, blocks, threads, c->args);
+	ret = cuEventRecord(c->stop, NULL);
+	if (ret)
+		die_cu("record", ret);
+	ret = cuEventSynchronize(c->stop);
+	if (ret)
+		die_cu("event sync", ret);
+	ret = cuEventElapsedTime(&ms, c->start, c->stop);
+	if (ret)
+		die_cu("elapsed", ret);
+	if (ms <= 0.f)
+		die("scatter timer returned zero");
+	return (double)ms;
+}
+
+static void run_scatter(const char *op)
+{
+	char ptx[PTX_CAP];
+	struct scatter_ctx c;
+	unsigned int *remote = malloc(SCATTER_RECORDS * sizeof(*remote));
+	unsigned int *gpu = malloc(SCATTER_RECORDS * sizeof(*gpu));
+	unsigned long long *pairs = malloc(SCATTER_RECORDS * 2U * sizeof(*pairs));
+	double payload = (double)SCATTER_RECORDS * SCATTER_RECORD * SCATTER_PASSES;
+	unsigned int count = SCATTER_RECORDS;
+	unsigned int best_warps = 0;
+	double best = 0.0;
+	CUmodule module;
+	CUresult ret;
+	unsigned int i;
+
+	memset(&c, 0, sizeof(c));
+	c.d2h = strcmp(op, "d2h") == 0;
+	c.source = malloc(REGION_BYTES);
+	c.expected = malloc(REGION_BYTES);
+	c.readback = malloc(REGION_BYTES);
+	if (!remote || !gpu || !pairs || !c.source || !c.expected || !c.readback)
+		die("malloc scatter buffers failed");
+
+	pick_slots(remote, SCATTER_RECORDS, SCATTER_SEED);
+	pick_slots(gpu, SCATTER_RECORDS, SCATTER_SEED ^ 0x9e3779b97f4a7c15ULL);
+	fill_scatter_source(c.source);
+	memset(c.expected, SCATTER_POISON, REGION_BYTES);
+	for (i = 0; i < SCATTER_RECORDS; i++) {
+		size_t from = (size_t)(c.d2h ? gpu[i] : remote[i]) * SCATTER_SLOT;
+		size_t to = (size_t)(c.d2h ? remote[i] : gpu[i]) * SCATTER_SLOT;
+
+		pairs[2U * i] = from;
+		pairs[2U * i + 1U] = to;
+		memcpy(c.expected + to, c.source + from, SCATTER_RECORD);
+	}
+
+	ret = cuMemAlloc(&c.gpu, REGION_BYTES);
+	if (ret)
+		die_cu("alloc scatter gpu", ret);
+	ret = cuMemAlloc(&c.pairs, SCATTER_RECORDS * 2U * sizeof(*pairs));
+	if (ret)
+		die_cu("alloc scatter pairs", ret);
+	ret = cuMemAlloc(&c.flush, L2_FLUSH_BYTES);
+	if (ret)
+		die_cu("alloc l2 flush", ret);
+	ret = cuMemcpyHtoD(c.pairs, pairs, SCATTER_RECORDS * 2U * sizeof(*pairs));
+	if (ret)
+		die_cu("copy pairs", ret);
+	if (c.d2h) {
+		ret = cuMemcpyHtoD(c.gpu, c.source, REGION_BYTES);
+		if (ret)
+			die_cu("copy scatter source", ret);
+	} else {
+		memcpy(g_host, c.source, REGION_BYTES);
+		cache_invalidate(g_host, REGION_BYTES);
+	}
+
+	build_scatter_ptx(ptx, sizeof(ptx));
+	module = load_ptx(ptx, PTX_OPT_DEFAULT);
+	ret = cuModuleGetFunction(&c.fn, module, "scatter");
+	if (ret)
+		die_cu("scatter", ret);
+	ret = cuEventCreate(&c.start, 0);
+	if (ret)
+		die_cu("event", ret);
+	ret = cuEventCreate(&c.stop, 0);
+	if (ret)
+		die_cu("event", ret);
+	if (c.d2h) {
+		c.args[0] = &c.gpu;
+		c.args[1] = &g_dev;
+	} else {
+		c.args[0] = &g_dev;
+		c.args[1] = &c.gpu;
+	}
+	c.args[2] = &c.pairs;
+	c.args[3] = &count;
+
+	for (i = 0; i < sizeof(k_scatter_warps) / sizeof(k_scatter_warps[0]); i++) {
+		unsigned int warps = k_scatter_warps[i];
+		double mbps[REPS];
+		double ns[REPS];
+		unsigned int rep;
+		unsigned int pass;
+		size_t bad;
+		double mid;
+
+		(void)scatter_pass_ms(&c, warps);
+		/* The measured passes alone must leave every record in place. */
+		scatter_poison_dst(&c);
+		for (rep = 0; rep < REPS; rep++) {
+			double ms = 0.0;
+
+			for (pass = 0; pass < SCATTER_PASSES; pass++)
+				ms += scatter_pass_ms(&c, warps);
+			mbps[rep] = payload / 1e3 / ms;
+			ns[rep] = ms * 1e6 / ((double)SCATTER_RECORDS * SCATTER_PASSES);
+		}
+		bad = scatter_verify(&c);
+		mid = median3(mbps[0], mbps[1], mbps[2]);
+		printf("scatter op=%s record=%u slot=%u records=%u warps=%u MBps=%.2f ns_per_record=%.2f bad_bytes=%zu\n",
+		       op, SCATTER_RECORD, SCATTER_SLOT, SCATTER_RECORDS, warps, mid,
+		       median3(ns[0], ns[1], ns[2]), bad);
+		fflush(stdout);
+		if (bad)
+			die("scatter copy left wrong bytes");
+		if (mid > best) {
+			best = mid;
+			best_warps = warps;
+		}
+	}
+	printf("scatter op=%s max_MBps=%.2f warps=%u\n", op, best, best_warps);
+
+	cuEventDestroy(c.start);
+	cuEventDestroy(c.stop);
+	cuModuleUnload(module);
+	cuMemFree(c.flush);
+	cuMemFree(c.pairs);
+	cuMemFree(c.gpu);
+	free(c.readback);
+	free(c.expected);
+	free(c.source);
+	free(pairs);
+	free(gpu);
+	free(remote);
+}
+
+static void run_scatter_all(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < sizeof(k_scatter_ops) / sizeof(k_scatter_ops[0]); i++)
+		run_scatter(k_scatter_ops[i]);
+}
+
 static void run_all(void)
 {
 	unsigned int i;
@@ -1046,6 +1385,7 @@ static void run_all(void)
 		run_traverse(k_grains[i]);
 	}
 	run_bw_all();
+	run_scatter_all();
 }
 
 static void dump_ptx(unsigned int grain)
@@ -1069,6 +1409,8 @@ static void dump_ptx(unsigned int grain)
 		build_bw_ptx(ptx, sizeof(ptx), k_bw_ops[i]);
 		fputs(ptx, stdout);
 	}
+	build_scatter_ptx(ptx, sizeof(ptx));
+	fputs(ptx, stdout);
 }
 
 static void usage(const char *argv0)
@@ -1080,11 +1422,12 @@ static void usage(const char *argv0)
 		"  %s lat_wr <numa-id|local> <grain> [random|seq]\n"
 		"  %s traverse <numa-id|local> <grain>\n"
 		"  %s bw <numa-id|local>\n"
+		"  %s scatter <numa-id|local> [h2d|d2h]\n"
 		"  %s all <numa-id|local>\n"
 		"  %s dump <grain>\n"
 		"grains: 4 8 16 32 64 128 256 512 1024 264 656\n"
 		"every timed access is a GPU load or store of cacheable memory\n",
-		argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+		argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv)
@@ -1154,6 +1497,15 @@ int main(int argc, char **argv)
 			rc = 1;
 		} else {
 			run_bw_all();
+		}
+	} else if (strcmp(cmd, "scatter") == 0) {
+		if (argc == 3)
+			run_scatter_all();
+		else if (strcmp(argv[3], "h2d") == 0 || strcmp(argv[3], "d2h") == 0)
+			run_scatter(argv[3]);
+		else {
+			usage(argv[0]);
+			rc = 1;
 		}
 	} else {
 		usage(argv[0]);

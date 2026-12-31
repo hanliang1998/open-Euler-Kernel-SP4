@@ -15,6 +15,7 @@ from pathlib import Path
 PLOT_TYPES = (
     "traverse",
     "bw",
+    "scatter",
 )
 
 # Per-grain bandwidth, only present in runs split from older logs.
@@ -40,6 +41,10 @@ TRAVERSE = re.compile(
     r"total_us=([0-9.]+) ns_per_access=([0-9.]+) steps=(\d+)$"
 )
 BW_MAX = re.compile(r"^bw op=(\w+) max_MBps=([0-9.]+) threads=(\d+)$")
+SCATTER = re.compile(
+    r"^scatter op=(\w+) record=\d+ slot=\d+ records=\d+ warps=(\d+) "
+    r"MBps=([0-9.]+) ns_per_record=([0-9.]+) bad_bytes=\d+$"
+)
 BW = re.compile(
     r"^bw op=(\w+) grain=(\d+) gpu_ops=(\d+) stride=(\d+) MBps=([0-9.]+)$"
 )
@@ -150,6 +155,46 @@ def draw_bw(plt, run_name, path, out_path):
     ax.set_title(f"Peak bandwidth  run {run_name}")
     ax.grid(True, axis="y", linestyle="--", linewidth=0.5, alpha=0.7)
     ax.set_axisbelow(True)
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=140)
+    plt.close(fig)
+    return True
+
+
+def draw_scatter(plt, run_name, path, out_path):
+    """Bandwidth and time per record against the number of warps, H2D and D2H."""
+    names = {"h2d": "Remote -> GPU (h2d)", "d2h": "GPU -> remote (d2h)"}
+    bandwidth, per_record = {}, {}
+    for match in filter(None, map(SCATTER.match, data_lines(path))):
+        op, warps = names.get(match.group(1), match.group(1)), int(match.group(2))
+        bandwidth.setdefault(op, []).append((warps, float(match.group(3)) / 1000))
+        per_record.setdefault(op, []).append((warps, float(match.group(4))))
+    if not bandwidth:
+        return False
+    warps = sorted({w for points in bandwidth.values() for w, _ in points})
+    positions = {w: index for index, w in enumerate(warps)}
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.2))
+    panels = (
+        (axes[0], bandwidth, "Bandwidth (GB/s, payload)", False),
+        (axes[1], per_record, "Time per record (ns, log scale)", True),
+    )
+    for ax, series, ylabel, log in panels:
+        series = {name: sorted(points) for name, points in series.items()}
+        for name, points in series.items():
+            ax.plot([positions[w] for w, _ in points], [v for _, v in points],
+                    marker="o", linewidth=1.6, label=name)
+        if log:
+            ax.set_yscale("log")
+        label_points(ax, series, positions)
+        ax.margins(x=0.05, y=0.12)
+        ax.set_xticks(range(len(warps)))
+        ax.set_xticklabels([str(w) for w in warps])
+        ax.set_xlabel("Warps copying at the same time (one record per warp)")
+        ax.set_ylabel(ylabel)
+        ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.7)
+        ax.legend(loc="best")
+    fig.suptitle(f"Scatter copy of random 656B records  run {run_name}")
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=140)
@@ -278,9 +323,10 @@ def main():
             if kind != "bw" or not old_bw:
                 missing.append(str(path))
             continue
-        if kind == "bw":
+        if kind in ("bw", "scatter"):
             out_path = out_root / kind / f"{run_name}.png"
-            if draw_bw(plt, run_name, path, out_path):
+            draw = draw_bw if kind == "bw" else draw_scatter
+            if draw(plt, run_name, path, out_path):
                 drawn.append(out_path)
             else:
                 missing.append(str(path))

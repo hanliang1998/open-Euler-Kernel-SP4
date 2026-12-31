@@ -13,6 +13,7 @@ ublmbench 的计时访问由 CPU 发出。这里每一次计时访问都由 GPU 
 | `lat_wr` | `lat_mem_wr_ub` | `(追逐 + 写 + membar.sys) - 同粒度的读时延`。默认随机顺序，也可 `seq` |
 | `traverse` | `traverse_lat_rd_ub_64B` | 按粒度顺序读完整块 64MB |
 | `bw` | `bw_mem_ub` | 带宽上限：`rd` 读、`wr` 写、`rdwr` 读后写，各输出一行 |
+| `scatter` | ascend-copy-bench 的离散拷贝 | 随机 656B 记录在远端内存和 GPU 显存之间拷贝，`h2d` / `d2h` 两个方向 |
 
 时延和遍历的粒度：`4 8 16 32 64 128 256 512 1024 264 656`。带宽不分粒度。
 
@@ -54,6 +55,31 @@ ns       raw_ns - rd_ns，即写入并确认完成的时间
 
 读时延使用 64MB 工作集，大于 A100 的 L2，随机追逐基本落在远端 DRAM。时延和遍历用 GPU `clock64` 计时，带宽用 CUDA event 计时。每项先预热，再取 3 次的中位数。
 
+## 离散拷贝 scatter
+
+参照 ascend-copy-bench 的离散用例，模拟 KV cache 放在远端内存、按条取回 GPU 的访问方式：
+
+- 远端 64MB 分成 768B 的槽，每个槽从 128B 边界开始，存一条 656B 记录。GPU 显存里有同样的一块。
+- 用固定种子随机选 16384 条记录（与参考仓库的 64 × 256 条相同），组成 `(源偏移, 目标偏移)` 地址表，放在 GPU 显存里。源和目标都不重复，顺序随机。
+- `h2d` 从远端拷到 GPU 显存，`d2h` 反过来。
+- **一个 warp 负责一条记录**：656B = 41 × 16B，第一条指令 32 个线程各 16B，共 512B；第二条指令 9 个线程各 16B。两条读连续发出，数据回来后再写。
+- 同时拷贝的 warp 数依次取 1、4、16、64、256、1024、2048、4096，每档各输出一行，最后输出带宽最高的一档。
+
+计时用 CUDA event，每一遍拷完全部 16384 条，每次测 16 遍，取 3 次的中位数。每一遍之前先写 128MB 显存，把 A100 的 40MB L2 清掉，这段时间不计入，所以记录不会从上一遍留下的 L2 里读到。
+
+预热之后把目标区填成 `0x41`，计时结束后逐字节核对两侧的整块 64MB：目标里每条记录都要正确，其余字节必须仍是 `0x41`，源数据不能变。有错误时程序打印错误字节数并退出。
+
+```text
+scatter op=h2d record=656 slot=768 records=16384 warps=<warp 数> MBps=<带宽> ns_per_record=<每条耗时> bad_bytes=0
+scatter op=h2d max_MBps=<最高带宽> warps=<对应的 warp 数>
+```
+
+- `MBps` 只算一次 656B 的有效数据，不把读和写加在一起，和参考仓库一致。
+- `ns_per_record` 是总时间除以记录数。`warps=1` 时一条拷完才开始下一条，接近单条记录的耗时（读回来再写出）；warp 多时它是吞吐的倒数。
+- 每一遍都要启动一次 kernel，启动开销约几微秒，相对一遍的时间很小。
+
+和 `bw` 的区别：`bw` 是整块连续读写；scatter 每条只有 656B，地址随机，每条会碰到 6 个 128B 缓存行，更接近真实业务。
+
 ## 编译
 
 在 node2 上：
@@ -88,6 +114,8 @@ node1 保持内存借出。在 node2 上先建立 cacheable NUMA 借用：
 ./gpu_ubmem_bench lat_wr <numa-id> 64 seq
 ./gpu_ubmem_bench traverse <numa-id> 64
 ./gpu_ubmem_bench bw <numa-id>
+./gpu_ubmem_bench scatter <numa-id>
+./gpu_ubmem_bench scatter <numa-id> h2d
 ./gpu_ubmem_bench all <numa-id>
 ```
 
@@ -124,6 +152,7 @@ runtest/lat_rd/001.log
 runtest/lat_wr/001.log
 runtest/traverse/001.log
 runtest/bw/001.log
+runtest/scatter/001.log
 ```
 
 按类型查找时，直接打开对应文件夹。例如第二次测试的带宽在 `runtest/bw/002.log`。
@@ -141,6 +170,7 @@ python3 plot_result.py 001
 runplot/latency/001.png     读时延和写时延，画在同一张图
 runplot/traverse/001.png    遍历
 runplot/bw/001.png          带宽上限，三根柱子
+runplot/scatter/001.png     离散拷贝：左边带宽，右边每条耗时，横轴是 warp 数
 ```
 
 曲线的每个点都标出数值。时延图的读和写默认都画随机访问（`random`），加 `--order seq` 画顺序访问。`lat_rd` 里删掉的行会从 `runtest/raw/` 里找回。旧日志的写时延只有 `raw_ns` 和 `base_ns`，画图时会改用 `raw_ns` 减去同一次测试里同粒度、同顺序的读时延。旧日志的写时延只测了随机顺序，选 `seq` 时写仍画随机，图例会标明。

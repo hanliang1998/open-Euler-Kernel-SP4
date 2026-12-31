@@ -19,6 +19,7 @@ TYPE_ORDER = (
     "lat_wr",
     "traverse",
     "bw",
+    "scatter",
     "bw_rd",
     "bw_wr",
     "bw_rdwr",
@@ -36,6 +37,7 @@ PATTERNS = (
     ("lat_wr", re.compile(r"^lat_wr grain=")),
     ("traverse", re.compile(r"^traverse grain=")),
     ("bw", re.compile(r"^bw op=(?:rd|wr|rdwr) max_MBps=")),
+    ("scatter", re.compile(r"^scatter op=(?:h2d|d2h) ")),
     ("bw_grain", re.compile(r"^bw op=(rd|wr|rdwr|frd|fwr|frdwr) grain=")),
 )
 
